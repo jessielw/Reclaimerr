@@ -288,7 +288,9 @@ Each media server card in **Settings -> Media Servers** has its own **Sync** but
 
 Radarr, Sonarr and Seerr each support several named instances, added from the **Instance** selector at the top of their settings tab. A request frontend usually sits beside each media server, so an Overseerr and a Jellyseerr can be configured side by side.
 
-Every Seerr instance is queried for the same question and the answers are combined: a title counts as requested if any instance holds a request for it, and its request age is that of the newest live request on any instance. Deleting media clears the request and media entry on every configured instance.
+Every Seerr instance is queried for the same question and the answers are combined: a title counts as requested if any instance holds a request for it, and its request age is that of the newest live request on any instance.
+
+Movie cleanup preserves Seerr request history, including requests for any remaining HD or 4K copy. Retained completed requests still count for title-level requester conditions. After the media server and Radarr reflect the removal, Seerr's Media Availability Sync can make the removed quality requestable again. To refresh sooner, run **Media Availability Sync** under **Settings → Jobs & Cache** in Seerr. Availability may need to be refreshed manually on request servers without this job. Series deletion clears the series and its requests on each configured instance.
 
 Requesters are identified per instance, because a Seerr user ID only names a person within the Seerr that issued it. Rules and requester watch mappings therefore record `instanceId:userId` rather than a bare number, and the same person with an account on two Seerrs counts as two requesters. See [Rules](../usage/rules.md#seerr-requester-watch-state).
 
