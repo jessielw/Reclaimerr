@@ -10815,19 +10815,6 @@ async def _delete_movie_candidates(
                             if reclaim_candidate:
                                 await db.delete(reclaim_candidate)
 
-                        movie_tmdb_id = movie_info.get("tmdb_id")
-                        if service_manager.has_seerr and movie and movie_tmdb_id:
-                            try:
-                                await _reset_seerr_request(
-                                    movie_tmdb_id, MediaType.MOVIE
-                                )
-                            except PlaybackDeferred:
-                                raise
-                            except Exception as e:
-                                LOG.warning(
-                                    f"Failed to reset Seerr request for {movie_info['title']}: {e}"
-                                )
-
                         db.add(
                             ReclaimHistory(
                                 approved_by=approved_by,
@@ -11212,19 +11199,6 @@ async def _delete_movie_candidates(
                             if reclaim_candidate:
                                 await db.delete(reclaim_candidate)
 
-                        movie_tmdb_id = movie_info.get("tmdb_id")
-                        if service_manager.has_seerr and movie and movie_tmdb_id:
-                            try:
-                                await _reset_seerr_request(
-                                    movie_tmdb_id, MediaType.MOVIE
-                                )
-                            except PlaybackDeferred:
-                                raise
-                            except Exception as e:
-                                LOG.warning(
-                                    f"Failed to reset Seerr request for {movie_info['title']}: {e}"
-                                )
-
                         db.add(
                             ReclaimHistory(
                                 approved_by=approved_by,
@@ -11595,7 +11569,7 @@ async def _delete_series_candidates(
                     series_tmdb_id = series_info.get("tmdb_id")
                     if service_manager.has_seerr and series and series_tmdb_id:
                         try:
-                            await _reset_seerr_request(series_tmdb_id, MediaType.SERIES)
+                            await _reset_seerr_tv_requests(series_tmdb_id)
                         except PlaybackDeferred:
                             raise
                         except Exception as e:
@@ -11818,7 +11792,7 @@ async def _delete_series_candidates(
                     series_tmdb_id = series_info.get("tmdb_id")
                     if service_manager.has_seerr and series and series_tmdb_id:
                         try:
-                            await _reset_seerr_request(series_tmdb_id, MediaType.SERIES)
+                            await _reset_seerr_tv_requests(series_tmdb_id)
                         except PlaybackDeferred:
                             raise
                         except Exception as e:
@@ -13308,16 +13282,6 @@ async def _delete_movies_via_media_server(
                 if cand:
                     await db.delete(cand)
 
-                if service_manager.has_seerr and movie.tmdb_id:
-                    try:
-                        await _reset_seerr_request(movie.tmdb_id, MediaType.MOVIE)
-                    except PlaybackDeferred:
-                        raise
-                    except Exception as e:
-                        LOG.warning(
-                            f"Failed to reset Seerr request for '{movie.title}': {e}"
-                        )
-
                 db.add(
                     ReclaimHistory(
                         approved_by=approved_by,
@@ -13463,7 +13427,7 @@ async def _delete_series_via_media_server(
 
                 if service_manager.has_seerr and series_obj.tmdb_id:
                     try:
-                        await _reset_seerr_request(series_obj.tmdb_id, MediaType.SERIES)
+                        await _reset_seerr_tv_requests(series_obj.tmdb_id)
                     except PlaybackDeferred:
                         raise
                     except Exception as e:
@@ -13513,60 +13477,22 @@ async def _delete_series_via_media_server(
     return deleted_count
 
 
-async def _reset_seerr_request(
-    tmdb_id: int,
-    media_type: MediaType,
-    *,
-    config_ids: Collection[int] | None = None,
-) -> None:
-    """Remove requests and media items in Seerr (Overseerr/Jellyseerr) after media deletion.
+async def _reset_seerr_tv_requests(tmdb_id: int) -> None:
+    """Remove a series and its requests from each configured Seerr instance.
 
-    Args:
-        tmdb_id: TMDB ID of the media
-        media_type: Movie or Series
-        config_ids: Limit the fan-out to these Seerr configs; every configured
-            instance when omitted.
+    Movie cleanup leaves availability to Seerr's per-quality sync because a
+    title-wide reset would also erase requests for a surviving quality.
     """
-    clients = service_manager.seerr_clients()
-    if config_ids is not None:
-        clients = {
-            config_id: client
-            for config_id, client in clients.items()
-            if config_id in config_ids
-        }
-    if not clients:
-        return
-
-    # Per instance, so one Seerr refusing the delete does not leave the others
-    # holding a request for media that is already gone.
-    for config_id, client in clients.items():
+    for config_id, client in service_manager.seerr_clients().items():
         try:
-            if media_type is MediaType.MOVIE:
-                # delete all requests first
-                await client.delete_movie_requests(tmdb_id)
-                LOG.debug(
-                    f"Deleted Seerr movie requests for TMDB ID {tmdb_id} "
-                    f"on config {config_id}"
-                )
-                # then delete the media item itself
-                await client.delete_movie_media(tmdb_id)
-                LOG.debug(
-                    f"Deleted Seerr movie media for TMDB ID {tmdb_id} "
-                    f"on config {config_id}"
-                )
-            else:
-                # delete all requests first
-                await client.delete_tv_requests(tmdb_id)
-                LOG.debug(
-                    f"Deleted Seerr TV requests for TMDB ID {tmdb_id} "
-                    f"on config {config_id}"
-                )
-                # then delete the media item itself
-                await client.delete_tv_media(tmdb_id)
-                LOG.debug(
-                    f"Deleted Seerr TV media for TMDB ID {tmdb_id} "
-                    f"on config {config_id}"
-                )
+            await client.delete_tv_requests(tmdb_id)
+            LOG.debug(
+                f"Deleted Seerr TV requests for TMDB ID {tmdb_id} on config {config_id}"
+            )
+            await client.delete_tv_media(tmdb_id)
+            LOG.debug(
+                f"Deleted Seerr TV media for TMDB ID {tmdb_id} on config {config_id}"
+            )
         except PermissionError as e:
             LOG.warning(
                 f"Seerr permission error for TMDB {tmdb_id} on config {config_id}: {e}"

@@ -21,8 +21,9 @@ from backend.database.models import (
     ReclaimRule,
     ServiceConfig,
 )
-from backend.enums import MediaType, Service
+from backend.enums import MediaType, SeerrRequestStatus, Service
 from backend.models.live_playback import PlaybackDeferral, PlaybackDeferred
+from backend.services.seerr import SeerrClient
 from backend.tasks import cleanup
 
 
@@ -177,6 +178,25 @@ async def _make_session(monkeypatch):
     )
     monkeypatch.setattr(cleanup, "async_db", session_maker)
     return engine, session_maker
+
+
+@pytest.fixture
+def seerr_api(monkeypatch):
+    media_info = {"id": 20, "requests": []}
+
+    async def respond(method, endpoint, **kwargs):
+        if method == "GET":
+            return 200, {"mediaInfo": media_info}
+        return 204, None
+
+    request = AsyncMock(side_effect=respond)
+    monkeypatch.setattr(SeerrClient, "_make_request", request)
+    monkeypatch.setattr(
+        cleanup.service_manager,
+        "_seerr_clients",
+        {1: SeerrClient(api_key="test", base_url="http://seerr.invalid")},
+    )
+    return media_info, request
 
 
 async def _seed_movie_version_case(
@@ -713,9 +733,10 @@ def test_whole_movie_without_radarr_ref_records_failure_when_fallback_disabled(
 
 
 def test_whole_movie_radarr_batch_failure_records_candidate_error(
-    monkeypatch,
+    monkeypatch, seerr_api
 ) -> None:
     async def run() -> None:
+        _, request = seerr_api
         engine, session_maker = await _make_session(monkeypatch)
         try:
             async with session_maker() as db:
@@ -734,6 +755,7 @@ def test_whole_movie_radarr_batch_failure_records_candidate_error(
             )
 
             assert deleted == 0
+            request.assert_not_awaited()
             async with session_maker() as db:
                 candidate = await db.get(ReclaimCandidate, candidate_id)
                 assert candidate is not None
@@ -741,6 +763,107 @@ def test_whole_movie_radarr_batch_failure_records_candidate_error(
                 assert candidate.last_delete_error is not None
                 assert "Radarr delete failed" in candidate.last_delete_error
                 assert "radarr unavailable" in candidate.last_delete_error
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "second_delete_succeeds", [True, False], ids=["both", "partial"]
+)
+def test_whole_movie_across_two_radarr_instances_preserves_seerr_requests(
+    monkeypatch, seerr_api, second_delete_succeeds
+) -> None:
+    async def run() -> None:
+        _, request = seerr_api
+        engine, session_maker = await _make_session(monkeypatch)
+        try:
+            async with session_maker() as db:
+                movie_id, candidate_id, config_id = await _seed_whole_movie_case(
+                    db, with_arr_ref=True
+                )
+                second_config = ServiceConfig(
+                    service_type=Service.RADARR,
+                    base_url="http://radarr-4k",
+                    api_key="secret",
+                    name="Radarr 4K",
+                    enabled=True,
+                )
+                db.add(second_config)
+                await db.flush()
+                db.add(
+                    MovieArrRef(
+                        movie_id=movie_id,
+                        service_config_id=second_config.id,
+                        arr_movie_id=66,
+                        arr_movie_path="/data/movies-4k/Movie1",
+                        tmdb_id=101,
+                    )
+                )
+                await db.commit()
+                second_config_id = second_config.id
+
+            assert config_id is not None
+            primary = FakeRadarr()
+            secondary = FakeRadarr() if second_delete_succeeds else FailingRadarr()
+            delete_secondary = AsyncMock(wraps=secondary.delete_movies)
+            monkeypatch.setattr(secondary, "delete_movies", delete_secondary)
+            _patch_services(
+                monkeypatch, {config_id: primary, second_config_id: secondary}
+            )
+
+            deleted = await cleanup._delete_movie_candidates(
+                restrict_to_ids=frozenset([candidate_id]),
+                approved_by="tester",
+            )
+
+            assert deleted == 1
+            assert [batch["movie_ids"] for batch in primary.deleted] == [[55]]
+            delete_secondary.assert_awaited_once_with([66], add_import_exclusion=True)
+            request.assert_not_awaited()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_whole_movie_media_server_fallback_preserves_seerr_requests(
+    monkeypatch, seerr_api
+) -> None:
+    async def run() -> None:
+        _, request = seerr_api
+        engine, session_maker = await _make_session(monkeypatch)
+        try:
+            async with session_maker() as db:
+                movie_id, candidate_id, _ = await _seed_whole_movie_case(
+                    db, media_server_fallback_enabled=True
+                )
+                db.add(
+                    MovieVersion(
+                        movie_id=movie_id,
+                        service=Service.PLEX,
+                        service_item_id="movie-item",
+                        service_media_id="movie-media",
+                        library_id="movies",
+                        library_name="Movies",
+                        path="/plex/movies/Movie1/Movie1.mkv",
+                        size=100,
+                    )
+                )
+                await db.commit()
+
+            media = FakeMediaServer()
+            _patch_services(monkeypatch, {}, media_server=media)
+
+            deleted = await cleanup._delete_movie_candidates(
+                restrict_to_ids=frozenset([candidate_id]),
+                approved_by="tester",
+            )
+
+            assert deleted == 1
+            assert media.deleted_items == ["movie-item"]
+            request.assert_not_awaited()
         finally:
             await engine.dispose()
 
@@ -992,39 +1115,68 @@ def test_protected_twin_blocks_deleting_the_same_file(monkeypatch) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "selected_is_4k", [False, True], ids=["delete-hd", "delete-4k"]
+)
+@pytest.mark.parametrize(
+    "retained_request_status",
+    [
+        SeerrRequestStatus.PENDING,
+        SeerrRequestStatus.APPROVED,
+        SeerrRequestStatus.COMPLETED,
+    ],
+    ids=["pending", "downloading", "available"],
+)
 def test_single_version_multi_radarr_uses_path_mapping_to_target_ref(
-    monkeypatch,
+    monkeypatch, seerr_api, selected_is_4k, retained_request_status
 ) -> None:
     async def run() -> None:
+        media_info, request = seerr_api
+        media_info["requests"] = [
+            {
+                "id": request_id,
+                "type": "movie",
+                "status": status.value,
+                "media": {"id": media_info["id"], "tmdbId": 101},
+                "requestedBy": {"id": request_id},
+                "createdAt": "2026-11-28T00:00:00Z",
+                "is4k": is_4k,
+            }
+            for request_id, status, is_4k in (
+                (31, SeerrRequestStatus.COMPLETED, selected_is_4k),
+                (32, retained_request_status, not selected_is_4k),
+            )
+        ]
+        selected_quality = "4k" if selected_is_4k else "hd"
+        retained_quality = "hd" if selected_is_4k else "4k"
+        version_paths = [f"/plex-{selected_quality}/Movie1/Movie1.mkv"]
+        retained_file_exists = retained_request_status is SeerrRequestStatus.COMPLETED
+        if retained_file_exists:
+            version_paths.append(f"/plex-{retained_quality}/Movie1/Movie1.mkv")
+
         engine, session_maker = await _make_session(monkeypatch)
         try:
             async with session_maker() as db:
                 movie_id, candidate_ids, config_id = await _seed_movie_version_case(
                     db,
-                    version_paths=["/plex/movies/Movie1/Movie1.mkv"],
+                    version_paths=version_paths,
                     candidate_version_indexes=[0],
                     path_mappings=[
                         {
-                            "source_prefix": "/plex/movies",
-                            "local_prefix": "/library/movies",
-                        },
-                        {
-                            "source_prefix": "/radarr1080",
-                            "local_prefix": "/library/movies",
-                        },
-                        {
-                            "source_prefix": "/radarr4k",
-                            "local_prefix": "/library-4k",
-                        },
+                            "source_prefix": f"/{provider}-{quality}",
+                            "local_prefix": f"/library-{quality}",
+                        }
+                        for quality in (selected_quality, retained_quality)
+                        for provider in ("plex", "radarr")
                     ],
-                    arr_movie_path="/radarr1080/Movie1",
+                    arr_movie_path=f"/radarr-{selected_quality}/Movie1",
                     arr_movie_id=55,
                 )
                 second_config = ServiceConfig(
                     service_type=Service.RADARR,
-                    base_url="http://radarr-4k",
+                    base_url=f"http://radarr-{retained_quality}",
                     api_key="secret",
-                    name="Radarr 4K",
+                    name=f"Radarr {retained_quality}",
                     enabled=True,
                 )
                 db.add(second_config)
@@ -1034,7 +1186,7 @@ def test_single_version_multi_radarr_uses_path_mapping_to_target_ref(
                         movie_id=movie_id,
                         service_config_id=second_config.id,
                         arr_movie_id=66,
-                        arr_movie_path="/radarr4k/Movie1",
+                        arr_movie_path=f"/radarr-{retained_quality}/Movie1",
                         tmdb_id=101,
                     )
                 )
@@ -1066,6 +1218,19 @@ def test_single_version_multi_radarr_uses_path_mapping_to_target_ref(
                 }
             ]
             assert secondary.deleted == []
+            async with session_maker() as db:
+                movie = await db.get(Movie, movie_id)
+                assert movie is not None
+                assert (movie.removed_at is None) is retained_file_exists
+                remaining_paths = (
+                    await db.scalars(
+                        select(MovieVersion.path).where(
+                            MovieVersion.movie_id == movie_id
+                        )
+                    )
+                ).all()
+                assert remaining_paths == version_paths[1:]
+            request.assert_not_awaited()
         finally:
             await engine.dispose()
 
@@ -1248,10 +1413,12 @@ def test_all_versions_selected_can_delete_via_radarr(monkeypatch) -> None:
     asyncio.run(run())
 
 
-def test_unmonitor_action_still_deletes_selected_file_locally(
-    monkeypatch, tmp_path: Path
+@pytest.mark.parametrize("arr_action", ["unmonitor", "unmonitor_only"])
+def test_movie_unmonitor_preserves_seerr_requests(
+    monkeypatch, tmp_path: Path, seerr_api, arr_action
 ) -> None:
     async def run() -> None:
+        _, request = seerr_api
         movie_dir = tmp_path / "movies" / "Movie1"
         movie_dir.mkdir(parents=True)
         media_file = movie_dir / "Movie1.mkv"
@@ -1264,7 +1431,7 @@ def test_unmonitor_action_still_deletes_selected_file_locally(
                     db,
                     version_paths=["/data/movies/Movie1/Movie1.mkv"],
                     candidate_version_indexes=[0],
-                    arr_action="unmonitor",
+                    arr_action=arr_action,
                     path_mappings=[
                         {
                             "source_prefix": "/data",
@@ -1284,12 +1451,14 @@ def test_unmonitor_action_still_deletes_selected_file_locally(
             assert deleted == 1
             assert radarr.deleted == []
             assert radarr.unmonitored == [[55]]
-            assert not media_file.exists()
+            keep_files = arr_action == "unmonitor_only"
+            assert media_file.exists() is keep_files
             async with session_maker() as db:
                 assert await db.get(ReclaimCandidate, candidate_ids[0]) is None
                 movie = await db.get(Movie, movie_id)
                 assert movie is not None
-                assert movie.removed_at is not None
+                assert (movie.removed_at is None) is keep_files
+            request.assert_not_awaited()
         finally:
             await engine.dispose()
 

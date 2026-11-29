@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.20] - 2026-11-27
+
+### Fixed
+
+- Deleting an HD or 4K movie copy now preserves Seerr request history and the other quality's Radarr association. The removed quality becomes requestable again after the media server registers the removal and Seerr runs Media Availability Sync. #560
+
 ## [0.6.19] - 2026-11-27
 
 ### Fixed
