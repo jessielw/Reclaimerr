@@ -567,6 +567,7 @@ async def _delete_movie_file(
         local_path=str(local_path) if local_path else None,
         service_type=via,
         movie_version_id=rows[0].id,
+        reclaimed_bytes=f.size or None,
     )
 
 
@@ -708,6 +709,7 @@ async def _delete_episode_file(
         season_number=group.season_number,
         episode_id=group.item_id,
         episode_number=group.episode_number,
+        reclaimed_bytes=f.size or None,
     )
 
 
@@ -773,6 +775,7 @@ async def _delete_leftover_impl(
         local_path=str(local),
         service_type=Service.RADARR,
         service_config_id=row.service_config_id,
+        reclaimed_bytes=freed,
     )
     return freed
 

@@ -713,13 +713,35 @@ def _compose_body(
         return title, lead, _DEFAULT_BODY_FORMAT
 
     if notification_type is NotificationType.CLEANUP_FILES_REMOVED:
-        lines = []
+        grouped = defaultdict(list)
         for removal in context.get("removals", []):
-            parts = [f"**{removal['title']}**"]
-            if removal["scope"]:
-                parts.append(removal["scope"])
-            if removal["file_name"]:
-                parts.append(_code(removal["file_name"]))
+            grouped[
+                (
+                    removal["media_type"],
+                    removal["tmdb_id"] or removal["title"],
+                    removal["scope"],
+                )
+            ].append(removal)
+
+        lines = []
+        for group in grouped.values():
+            first = group[0]
+            parts = [f"**{first['title']}**"]
+            if first["scope"]:
+                parts.append(first["scope"])
+            sizes = [
+                r["reclaimed_bytes"] for r in group if r["reclaimed_bytes"] is not None
+            ]
+            if sizes:
+                size_label = f"**{_format_bytes(sum(sizes))}**"
+                if len(sizes) < len(group):
+                    size_label += " (known sizes)"
+                parts.append(size_label)
+            else:
+                parts.append("Size unavailable")
+            file_names = dict.fromkeys(r["file_name"] for r in group if r["file_name"])
+            if file_names:
+                parts.append(", ".join(_code(name) for name in file_names))
             lines.append("- " + _SEPARATOR.join(parts))
         body = "\n\n".join((lead, "\n".join(lines))) if lines else lead
         return title, body, _DEFAULT_BODY_FORMAT
@@ -962,16 +984,18 @@ async def build_cleanup_notification_context(
         }
 
 
-_cleanup_removals: ContextVar[list[CandidateFileEvent] | None] = ContextVar(
-    "cleanup_removals", default=None
+_cleanup_removals: ContextVar[list[tuple[CandidateFileEvent, int | None]] | None] = (
+    ContextVar("cleanup_removals", default=None)
 )
 
 
-def record_cleanup_file_removal(event: CandidateFileEvent) -> None:
+def record_cleanup_file_removal(
+    event: CandidateFileEvent, *, reclaimed_bytes: int | None = None
+) -> None:
     """Record a committed removal for the current batch notification."""
     removals = _cleanup_removals.get()
     if removals is not None and event.action in {"deleted", "unmonitored"}:
-        removals.append(event)
+        removals.append((event, reclaimed_bytes))
 
 
 @asynccontextmanager
@@ -981,7 +1005,7 @@ async def batch_cleanup_removal_notifications() -> AsyncIterator[None]:
         yield
         return
 
-    removals: list[CandidateFileEvent] = []
+    removals: list[tuple[CandidateFileEvent, int | None]] = []
     token = _cleanup_removals.set(removals)
     try:
         yield
@@ -994,10 +1018,12 @@ async def batch_cleanup_removal_notifications() -> AsyncIterator[None]:
                 LOG.error(f"Failed to send cleanup removal notification: {exc}")
 
 
-async def _notify_cleanup_removals(events: list[CandidateFileEvent]) -> None:
+async def _notify_cleanup_removals(
+    events: list[tuple[CandidateFileEvent, int | None]],
+) -> None:
     removals = {}
-    for event in events:
-        path = event.path or event.local_path or ""
+    for event, reclaimed_bytes in events:
+        path = (event.path or event.local_path or "").replace("\\", "/")
         is_file = (
             event.media_type == MediaType.MOVIE or event.episode_number is not None
         )
@@ -1009,26 +1035,46 @@ async def _notify_cleanup_removals(events: list[CandidateFileEvent]) -> None:
         )
         key = (
             event.media_type,
-            event.tmdb_id,
-            event.candidate_id,
+            event.tmdb_id or event.candidate_id,
             title,
             scope,
-            path if is_file else None,
+            (path or event.movie_version_id) if is_file else event.candidate_id,
         )
+        if key in removals and removals[key]["reclaimed_bytes"] is not None:
+            continue
         removals[key] = {
             "title": title,
+            "media_type": event.media_type.value,
+            "tmdb_id": event.tmdb_id,
             "scope": scope,
-            "file_name": path.replace("\\", "/").rsplit("/", 1)[-1]
-            if is_file
-            else None,
+            "file_name": path.rsplit("/", 1)[-1] if is_file and path else None,
+            "reclaimed_bytes": reclaimed_bytes,
         }
 
     count = len(removals)
+    sizes = [
+        removal["reclaimed_bytes"]
+        for removal in removals.values()
+        if removal["reclaimed_bytes"] is not None
+    ]
+    total = sum(sizes) if sizes else None
+    message = f"Removed **{count}** {_plural(count, 'media item')}"
+    if total is not None:
+        message += f"{_SEPARATOR}**{_format_bytes(total)}** estimated reclaimed"
+        if len(sizes) < count:
+            message += " (known sizes)"
+    else:
+        message += f"{_SEPARATOR}reclaimed space unavailable"
+
     await notify_all_users(
         notification_type=NotificationType.CLEANUP_FILES_REMOVED,
         title="Cleanup Files Removed",
-        message=f"Removed **{count}** {_plural(count, 'media item')}.",
-        context={"removed_count": count, "removals": list(removals.values())},
+        message=message,
+        context={
+            "removed_count": count,
+            "total_reclaimed_bytes": total,
+            "removals": list(removals.values()),
+        },
     )
 
 

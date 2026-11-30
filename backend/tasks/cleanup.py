@@ -9966,6 +9966,7 @@ async def _dispatch_reclaim_event(
     episode_id: int | None = None,
     episode_number: int | None = None,
     local_path: str | None = None,
+    reclaimed_bytes: int | None = None,
 ) -> None:
     record_outcome(
         candidate_id,
@@ -9992,7 +9993,7 @@ async def _dispatch_reclaim_event(
         episode_id=episode_id,
         episode_number=episode_number,
     )
-    record_cleanup_file_removal(event)
+    record_cleanup_file_removal(event, reclaimed_bytes=reclaimed_bytes)
     try:
         if event.local_path is None:
             event.local_path = await _resolve_event_local_path(
@@ -10288,6 +10289,7 @@ async def _delete_movie_version_candidates(
                 local_path=_path_text(local_path),
                 service_type=main_service_type,
                 movie_version_id=version.id,
+                reclaimed_bytes=version.size or None,
             )
         except PlaybackDeferred:
             raise
@@ -10462,7 +10464,7 @@ async def _delete_movie_version_files_via_radarr(
     )
 
     primary_candidate_id = candidate_ids[0] if candidate_ids else None
-    for version_id, version_path, _size, _attrs in version_details:
+    for version_id, version_path, version_size, _attrs in version_details:
         await _dispatch_reclaim_event(
             action="deleted",
             media_type=MediaType.MOVIE,
@@ -10472,6 +10474,7 @@ async def _delete_movie_version_files_via_radarr(
             path=version_path,
             service_type=Service.RADARR,
             movie_version_id=version_id,
+            reclaimed_bytes=version_size or None,
         )
     return 1
 
@@ -11385,6 +11388,9 @@ async def _delete_movie_candidates(
                                         "movie_version_id": version.id
                                         if version
                                         else None,
+                                        "reclaimed_bytes": (version.size or None)
+                                        if version
+                                        else history_size or None,
                                     }
                                 )
 
@@ -11769,6 +11775,14 @@ async def _delete_movie_candidates(
                                         "movie_version_id": version.id
                                         if version
                                         else None,
+                                        "reclaimed_bytes": (
+                                            version.size
+                                            if version
+                                            else movie.size
+                                            if is_whole_movie
+                                            else None
+                                        )
+                                        or None,
                                     }
                                 )
 
@@ -12081,6 +12095,7 @@ async def _delete_series_candidates(
             )
 
     series_to_delete: list[dict[str, Any]] = []
+    confirmed_series_routes: dict[int, set[tuple[int, int]]] = {}
     sonarr_refresh_after_delete: dict[int, set[int]] = {}
     for config_id, batch in series_to_delete_by_config.items():
         client = sonarr_clients.get(config_id)
@@ -12144,6 +12159,9 @@ async def _delete_series_candidates(
                 )
                 continue
             series_to_delete.append(series_info)
+            confirmed_series_routes.setdefault(series_info["series_id"], set()).add(
+                (config_id, series_info["sonarr_id"])
+            )
             sonarr_refresh_after_delete.setdefault(config_id, set()).add(
                 int(series_info["sonarr_id"])
             )
@@ -12171,6 +12189,16 @@ async def _delete_series_candidates(
                     if series:
                         series.removed_at = datetime.now(UTC)
                         series.added_at = None
+                        reclaimed_bytes = None
+                        if pressure_target is not None:
+                            reclaimed_bytes = sum(
+                                file.size for file in pressure_target.files
+                            )
+                        elif all(
+                            (config_id, arr_id) in confirmed_series_routes[series_id]
+                            for config_id, arr_id, _ in series_data[series_id]["refs"]
+                        ):
+                            reclaimed_bytes = series.size or None
                         event_refs = [r for r in series.service_refs if r.path] or [
                             None
                         ]
@@ -12184,6 +12212,7 @@ async def _delete_series_candidates(
                                     "service_type": ref.service
                                     if ref
                                     else Service.SONARR,
+                                    "reclaimed_bytes": reclaimed_bytes,
                                 }
                             )
 
@@ -12410,6 +12439,7 @@ async def _delete_series_candidates(
                                         "candidate_id": series_info["candidate_id"],
                                         "path": ref.path,
                                         "service_type": ref.service,
+                                        "reclaimed_bytes": series.size or None,
                                     }
                                 )
 
@@ -13174,6 +13204,7 @@ async def _delete_season_candidates(
             service_type=event_service_type,
             season_id=season.id,
             season_number=season_number,
+            reclaimed_bytes=None if season_kept_by_other_copy else season.size or None,
         )
         if sonarr_ref_config_id is not None and sonarr_ref_id is not None:
             sonarr_refresh_after_season_ops.setdefault(sonarr_ref_config_id, set()).add(
@@ -13791,7 +13822,8 @@ async def _delete_episode_candidates(
                     path=episode.path,
                     season_number=season.season_number,
                     episode_number=episode.episode_number,
-                )
+                ),
+                reclaimed_bytes=deleted_episode_size or None,
             )
         if sonarr_ref_config_id is not None and sonarr_ref_id is not None:
             sonarr_refresh_after_episode_ops.setdefault(
@@ -13952,6 +13984,7 @@ async def _delete_movies_via_media_server(
                     path=ver.path,
                     service_type=main_service_type,
                     movie_version_id=ver.id,
+                    reclaimed_bytes=ver.size or None,
                 )
 
         except PlaybackDeferred:
@@ -14103,6 +14136,7 @@ async def _delete_series_via_media_server(
                 candidate_id=candidate.id,
                 path=ref.path,
                 service_type=main_service_type,
+                reclaimed_bytes=series_obj.size or None,
             )
 
         except PlaybackDeferred:

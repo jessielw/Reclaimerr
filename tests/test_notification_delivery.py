@@ -119,6 +119,8 @@ async def test_cleanup_removal_alert_lists_completed_files_once(
         action="deleted",
         media_type=MediaType.MOVIE,
         title="Movie",
+        tmdb_id=10,
+        candidate_id=1,
         path=r"C:\media\movies\Movie_4K.mkv",
     )
     episode = CandidateFileEvent(
@@ -138,22 +140,54 @@ async def test_cleanup_removal_alert_lists_completed_files_once(
 
     with pytest.raises(RuntimeError, match="next removal failed"):
         async with notifications.batch_cleanup_removal_notifications():
-            notifications.record_cleanup_file_removal(movie)
+            notifications.record_cleanup_file_removal(
+                movie, reclaimed_bytes=2 * 1024**3
+            )
             async with notifications.batch_cleanup_removal_notifications():
-                notifications.record_cleanup_file_removal(movie)
-                notifications.record_cleanup_file_removal(episode)
+                notifications.record_cleanup_file_removal(
+                    CandidateFileEvent(
+                        action="deleted",
+                        media_type=MediaType.MOVIE,
+                        title="Movie",
+                        tmdb_id=10,
+                        candidate_id=2,
+                        path="C:/media/movies/Movie_4K.mkv",
+                    ),
+                    reclaimed_bytes=2 * 1024**3,
+                )
+                notifications.record_cleanup_file_removal(
+                    CandidateFileEvent(
+                        action="deleted",
+                        media_type=MediaType.MOVIE,
+                        title="Movie",
+                        tmdb_id=10,
+                        candidate_id=3,
+                        path="/media/movies/Movie_HD.mkv",
+                    ),
+                    reclaimed_bytes=1024**3,
+                )
+                notifications.record_cleanup_file_removal(episode, reclaimed_bytes=0)
+                notifications.record_cleanup_file_removal(
+                    CandidateFileEvent(
+                        action="deleted",
+                        media_type=MediaType.SERIES,
+                        title="Show",
+                        season_number=2,
+                    )
+                )
             assert not sent
             raise RuntimeError("next removal failed")
 
     assert len(sent) == 1
     alert = sent[0]
     assert alert["title"] == "Cleanup Files Removed"
-    assert "Removed **2** media items" in alert["message"]
-    assert "`Movie_4K.mkv`" in alert["message"]
-    assert "S01E03" in alert["message"]
-    assert "`episode.mkv`" in alert["message"]
+    assert "**3.0 GB** estimated reclaimed (known sizes)" in alert["message"]
+    assert "**Movie** · **3.0 GB** · `Movie_4K.mkv`, `Movie_HD.mkv`" in alert["message"]
+    assert "**Show** · S01E03 · **0 B** · `episode.mkv`" in alert["message"]
+    assert "**Show** · Season 2 · Size unavailable" in alert["message"]
     assert "/media" not in alert["message"]
-    assert alert["event"]["context"]["removed_count"] == 2
+    assert alert["event"]["context"]["removed_count"] == 4
+    assert alert["event"]["context"]["total_reclaimed_bytes"] == 3 * 1024**3
 
 
 def test_discord_webhook_deduplication_preserves_thread_targets() -> None:

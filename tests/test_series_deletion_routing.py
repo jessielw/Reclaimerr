@@ -1072,12 +1072,19 @@ def test_season_delete_scans_media_server_path_when_fallback_disabled(
             media = FakeMediaServer()
             _patch_services(monkeypatch, {config_ids[0]: sonarr}, media)
 
-            deleted = await cleanup._delete_season_candidates(
-                restrict_to_ids=frozenset([candidate_id]),
-                approved_by="tester",
-            )
+            notify = AsyncMock()
+            monkeypatch.setattr(notifications, "notify_all_users", notify)
+            async with notifications.batch_cleanup_removal_notifications():
+                deleted = await cleanup._delete_season_candidates(
+                    restrict_to_ids=frozenset([candidate_id]),
+                    approved_by="tester",
+                )
 
             assert deleted == 1
+            notify.assert_awaited_once()
+            removal = notify.await_args.kwargs["context"]["removals"][0]
+            assert removal["scope"] == "Season 1"
+            assert removal["reclaimed_bytes"] == 100
             assert sonarr.deleted_seasons == [(arr_ids[0], 1)]
             assert media.deleted_items == []
             assert media.scanned_paths == ["/data/Show/Season 01"]
@@ -1132,7 +1139,14 @@ def test_episode_delete_scans_media_server_path_when_fallback_disabled(
             assert deleted == 1
             notify.assert_awaited_once()
             assert notify.await_args.kwargs["context"]["removals"] == [
-                {"title": "Show", "scope": "S01E01", "file_name": "Show - S01E01.mkv"}
+                {
+                    "title": "Show",
+                    "media_type": "series",
+                    "tmdb_id": 2000,
+                    "scope": "S01E01",
+                    "file_name": "Show - S01E01.mkv",
+                    "reclaimed_bytes": 100,
+                }
             ]
             assert sonarr.deleted_episode_files == [900]
             assert media.deleted_items == []
@@ -1161,12 +1175,19 @@ def test_whole_series_delete_scans_media_server_paths(monkeypatch) -> None:
             media = FakeMediaServer()
             _patch_services(monkeypatch, {config_ids[0]: sonarr}, media)
 
-            deleted = await cleanup._delete_series_candidates(
-                restrict_to_ids=frozenset([candidate_id]),
-                approved_by="tester",
-            )
+            notify = AsyncMock()
+            monkeypatch.setattr(notifications, "notify_all_users", notify)
+            async with notifications.batch_cleanup_removal_notifications():
+                deleted = await cleanup._delete_series_candidates(
+                    restrict_to_ids=frozenset([candidate_id]),
+                    approved_by="tester",
+                )
 
             assert deleted == 1
+            notify.assert_awaited_once()
+            removal = notify.await_args.kwargs["context"]["removals"][0]
+            assert removal["scope"] is None
+            assert removal["reclaimed_bytes"] == 100
             assert sonarr.deleted_series == [arr_ids[0]]
             assert media.deleted_items == []
             assert media.scanned_paths == ["/data/Show"]

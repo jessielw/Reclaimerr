@@ -947,8 +947,17 @@ def test_partial_version_candidate_deletes_only_its_file_via_radarr(
 
             assert deleted == 1
             notify.assert_awaited_once()
-            assert notify.await_args.kwargs["context"]["removals"] == [
-                {"title": "Movie1", "scope": None, "file_name": "Movie1-1080p.mkv"}
+            context = notify.await_args.kwargs["context"]
+            assert context["total_reclaimed_bytes"] == 100
+            assert context["removals"] == [
+                {
+                    "title": "Movie1",
+                    "media_type": "movie",
+                    "tmdb_id": 101,
+                    "scope": None,
+                    "file_name": "Movie1-1080p.mkv",
+                    "reclaimed_bytes": 100,
+                }
             ]
             # the movie entry itself is untouched
             assert radarr.deleted == []

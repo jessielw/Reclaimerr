@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- Enable **Cleanup Files Removed** for a destination under **Settings → Notifications** to get one summary per batch of successful deletions, with filenames where available.
+- Enable **Cleanup Files Removed** for a destination under **Settings → Notifications** to get one summary per batch of successful deletions. It includes filenames where available and estimated space reclaimed by movie, show, season, or episode, with a batch total.
 - **Storage → Disk-pressure cleanup** can reclaim space from one filesystem until it reaches a recovery threshold. Preview the oldest-first order for movie versions and whole series, and use **Stop after current item** to end an active run. #564
 
 ### Fixed
