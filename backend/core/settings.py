@@ -68,6 +68,11 @@ class Settings(BaseSettings):
         description="Directory for custom media server collection posters.",
     )
 
+    storage_pressure_local_roots: tuple[Path, ...] = Field(
+        default=(),
+        description="JSON array of absolute directories approved for local disk checks.",
+    )
+
     # logging
     log_level: str = Field(
         default="INFO", description="Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL."
@@ -233,6 +238,20 @@ class Settings(BaseSettings):
     def validate_log_retention_days(cls, v: int) -> int:
         """Clamp log retention to a safe minimum."""
         return max(1, v)
+
+    @field_validator("storage_pressure_local_roots")
+    @classmethod
+    def validate_storage_pressure_local_roots(
+        cls, roots: tuple[Path, ...]
+    ) -> tuple[Path, ...]:
+        if any(
+            not root.is_absolute() or ".." in root.parts or "\x00" in str(root)
+            for root in roots
+        ):
+            raise ValueError(
+                "STORAGE_PRESSURE_LOCAL_ROOTS requires absolute directories"
+            )
+        return roots
 
     @field_validator("command_workers", mode="before")
     @classmethod

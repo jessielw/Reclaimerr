@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from backend.api.routes import storage as storage_routes
 from backend.api.routes.storage import (
     get_storage_pressure_run,
     stop_storage_pressure_run,
@@ -38,6 +39,7 @@ from backend.services.sonarr import SonarrClient
 from backend.services.storage_pressure import (
     PressureDisk,
     PressureFile,
+    PressureLocalPathNotAllowed,
     PressureTarget,
     PressureUnavailable,
     plan_pressure_target,
@@ -317,6 +319,79 @@ def test_missing_free_space_is_distinct_from_a_full_disk(monkeypatch, policy):
         assert (await read_pressure_disk(policy.source)).free == 0
 
     asyncio.run(run())
+
+
+def test_local_pressure_measures_configured_directory(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        storage_pressure.settings, "storage_pressure_local_roots", (tmp_path,)
+    )
+    source = StoragePressureSource(service_type="local", path=tmp_path.as_posix())
+
+    disk = asyncio.run(read_pressure_disk(source))
+
+    root = tmp_path.resolve()
+    stat = root.stat()
+    assert disk.mount == str(root)
+    assert disk.device == (stat.st_dev, stat.st_ino)
+    assert disk.total > 0
+    assert 0 <= disk.free <= disk.total
+
+
+@pytest.mark.parametrize("selection", ["unconfigured", "sibling", "child", "parent"])
+def test_local_pressure_rejects_unapproved_paths_before_resolving(
+    monkeypatch, tmp_path, selection
+):
+    allowed = tmp_path / "media"
+    paths = {
+        "unconfigured": allowed,
+        "sibling": tmp_path / "media-other",
+        "child": allowed / "child",
+        "parent": allowed / "..",
+    }
+    roots = () if selection == "unconfigured" else (allowed,)
+    monkeypatch.setattr(
+        storage_pressure.settings, "storage_pressure_local_roots", roots
+    )
+    source = StoragePressureSource(service_type="local", path=str(paths[selection]))
+
+    resolve = Mock(side_effect=AssertionError("Unapproved path reached resolve"))
+    with monkeypatch.context() as patch:
+        patch.setattr(type(tmp_path), "resolve", resolve)
+        with pytest.raises(
+            PressureLocalPathNotAllowed, match="STORAGE_PRESSURE_LOCAL_ROOTS"
+        ):
+            asyncio.run(read_pressure_disk(source))
+    resolve.assert_not_called()
+
+
+def test_unapproved_local_pressure_policy_fails_at_each_entry_point(
+    monkeypatch, tmp_path, policy
+):
+    monkeypatch.setattr(storage_pressure.settings, "storage_pressure_local_roots", ())
+    monkeypatch.setattr(
+        storage_routes, "_validate_storage_pressure_selection", AsyncMock()
+    )
+    monkeypatch.setattr(storage_routes, "candidate_workflow_lock", asyncio.Lock())
+    monkeypatch.setattr(cleanup, "candidate_workflow_lock", asyncio.Lock())
+    policy.source = StoragePressureSource(service_type="local", path=str(tmp_path))
+    admin = User(username="admin", password_hash="x", role=UserRole.ADMIN)
+    db = AsyncMock()
+
+    async def run():
+        for endpoint in (
+            storage_routes.save_storage_pressure,
+            storage_routes.get_storage_pressure_preview,
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await endpoint(policy, admin, db)
+            assert exc.value.status_code == 422
+            assert "STORAGE_PRESSURE_LOCAL_ROOTS" in exc.value.detail
+        assert (await cleanup._run_storage_pressure(policy))[
+            "reason"
+        ] == "disk_unavailable"
+
+    asyncio.run(run())
+    db.commit.assert_not_awaited()
 
 
 def test_paused_pressure_rule_keeps_ordinary_batch_and_routing_independent(

@@ -51,6 +51,11 @@ class ReclaimerServer:
         if "ADMIN_PASSWORD" in env_vars:
             os.environ["ADMIN_PASSWORD"] = env_vars["ADMIN_PASSWORD"]
 
+        if "STORAGE_PRESSURE_LOCAL_ROOTS" in env_vars:
+            os.environ.setdefault(
+                "STORAGE_PRESSURE_LOCAL_ROOTS", env_vars["STORAGE_PRESSURE_LOCAL_ROOTS"]
+            )
+
     #### path helpers
     @property
     def app_dir(self) -> Path:

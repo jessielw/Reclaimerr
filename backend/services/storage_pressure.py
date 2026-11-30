@@ -22,6 +22,7 @@ from backend.core.rule_engine import (
     normalize_rule_target,
 )
 from backend.core.service_manager import service_manager
+from backend.core.settings import settings
 from backend.core.utils.datetime_utils import ensure_utc
 from backend.core.utils.filesystem import (
     normalize_fpath,
@@ -58,6 +59,10 @@ from backend.services.sonarr import SonarrClient
 
 class PressureUnavailable(Exception):
     """The operation cannot be verified with the available evidence."""
+
+
+class PressureLocalPathNotAllowed(PressureUnavailable):
+    """The requested directory is outside the deployment's approved list."""
 
 
 class PressureOutsideFilesystem(PressureUnavailable):
@@ -180,10 +185,22 @@ class PressureDisk:
 
 async def read_pressure_disk(source: StoragePressureSource) -> PressureDisk:
     if source.service_type == "local":
-        path = Path(source.path)
-        if not path.is_absolute():
-            raise PressureUnavailable("The local storage path must be absolute")
-        root = path.resolve(strict=True)
+        requested = Path(source.path)
+        # The request selects a configured directory. Only the configured path
+        # reaches the filesystem, including during symlink resolution.
+        approved = next(
+            (
+                root
+                for root in settings.storage_pressure_local_roots
+                if root == requested
+            ),
+            None,
+        )
+        if approved is None:
+            raise PressureLocalPathNotAllowed(
+                "Select a local path listed in STORAGE_PRESSURE_LOCAL_ROOTS."
+            )
+        root = approved.resolve(strict=True)
         if not root.is_dir():
             raise PressureUnavailable("The local storage path must be a directory")
         stat = root.stat()

@@ -40,6 +40,7 @@ from backend.services.arr_disk import load_arr_disk_space
 from backend.services.arr_readd import READD_ACTION
 from backend.services.reclaimable import non_reclaiming_candidate_totals
 from backend.services.storage_pressure import (
+    PressureLocalPathNotAllowed,
     PressureRun,
     PressureUnavailable,
     active_pressure_run,
@@ -149,6 +150,8 @@ async def save_storage_pressure(
             await _validate_storage_pressure_selection(db, policy)
             try:
                 disk = await read_pressure_disk(policy.source)
+            except PressureLocalPathNotAllowed as exc:
+                raise HTTPException(422, str(exc)) from exc
             except Exception as exc:
                 raise HTTPException(
                     422, "The selected filesystem could not be verified."
@@ -178,6 +181,8 @@ async def get_storage_pressure_preview(
     await db.rollback()
     try:
         return await preview_storage_pressure(policy)
+    except PressureLocalPathNotAllowed as exc:
+        raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
         raise HTTPException(
             422, "The selected filesystem or candidate inventory could not be verified."

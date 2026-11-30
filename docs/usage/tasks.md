@@ -60,6 +60,8 @@ See [Deletion Flow](deletion-flow.md) for the full routing order and delete mode
 
 Open **Storage → Disk-pressure cleanup** as an administrator. Select one local filesystem or one mount reported by a specific Radarr or Sonarr instance. A local filesystem can cover both services when Reclaimerr can resolve their file paths on that filesystem. An Arr mount covers files verified through that same instance.
 
+To use a local filesystem, add its directory to `STORAGE_PRESSURE_LOCAL_ROOTS` and restart Reclaimerr. Use paths as seen by the Reclaimerr process, such as `/media` in Docker or `D:/Media` on Windows. Each directory you plan to select needs its own entry. To keep an existing local policy active after upgrading, include the path already saved in the policy. Without that entry, scheduled pressure cleanup skips the run. See [Environment Variables](../reference/environment-variables.md#backend-settings) for the setting format.
+
 1. Choose a start threshold and a higher recovery target, in GiB or percent free.
 2. Select automatic movie-version or whole-series rules using the **Delete** Arr action. Put the free-space threshold in the policy and use the rule for media eligibility. For a new rule, leave the rule disabled until you save the policy. Optionally limit the policy to selected libraries.
 3. Preview the order and estimated size. Enable and save the policy when ready, then check the **Delete cleanup candidates** schedule in Tasks.
