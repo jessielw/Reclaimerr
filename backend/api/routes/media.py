@@ -462,12 +462,15 @@ async def _get_candidate_page_groups(
 
     deletion_movie_delay_days = 14
     deletion_series_delay_days = 7
+    deletion_settings = None
     deletion_rule_actions: dict[int, dict[str, Any] | None] = {}
     if sort_by == "auto_delete_eligible_at":
-        settings = (await db.execute(select(GeneralSettings))).scalars().first()
-        if settings is not None:
-            deletion_movie_delay_days = settings.auto_delete_movie_delay_days
-            deletion_series_delay_days = settings.auto_delete_series_delay_days
+        deletion_settings = (
+            (await db.execute(select(GeneralSettings))).scalars().first()
+        )
+        if deletion_settings is not None:
+            deletion_movie_delay_days = deletion_settings.auto_delete_movie_delay_days
+            deletion_series_delay_days = deletion_settings.auto_delete_series_delay_days
         rule_ids = {
             rule_id
             for row in descriptor_rows
@@ -478,7 +481,9 @@ async def _get_candidate_page_groups(
                 rule.id: rule.action
                 for rule in (
                     await db.execute(
-                        select(ReclaimRule).where(ReclaimRule.id.in_(rule_ids))
+                        select(ReclaimRule).where(
+                            ReclaimRule.id.in_(rule_ids), ReclaimRule.enabled.is_(True)
+                        )
                     )
                 )
                 .scalars()
@@ -529,6 +534,7 @@ async def _get_candidate_page_groups(
             rule_actions_by_id=deletion_rule_actions,
             movie_delay_days=deletion_movie_delay_days,
             series_delay_days=deletion_series_delay_days,
+            storage_pressure_settings=deletion_settings,
         )
         deletion_at = (
             deletion_policy.eligible_at
@@ -1722,6 +1728,7 @@ async def get_candidates(
         for rule_id in (row.ReclaimCandidate.matched_rule_ids or [])
     }
     candidate_rule_actions_by_id: dict[int, dict[str, Any] | None] = {}
+    auto_delete_actions_by_id: dict[int, dict[str, Any] | None] = {}
     candidate_rule_descriptions_by_id: dict[int, str | None] = {}
     if candidate_rule_ids:
         candidate_rules = (
@@ -1735,6 +1742,9 @@ async def get_candidates(
         )
         candidate_rule_actions_by_id = {
             rule.id: rule.action for rule in candidate_rules
+        }
+        auto_delete_actions_by_id = {
+            rule.id: rule.action for rule in candidate_rules if rule.enabled
         }
         candidate_rule_descriptions_by_id = {
             rule.id: rule.description for rule in candidate_rules
@@ -1941,10 +1951,11 @@ async def get_candidates(
             timer_started_at=c.auto_delete_timer_started_at,
             postponed_until=c.auto_delete_postponed_until,
             cancelled_at=c.auto_delete_cancelled_at,
-            rule_actions_by_id=candidate_rule_actions_by_id,
+            rule_actions_by_id=auto_delete_actions_by_id,
             movie_delay_days=auto_delete_movie_delay_days,
             series_delay_days=auto_delete_series_delay_days,
             now=candidate_policy_now,
+            storage_pressure_settings=auto_delete_settings,
         )
         is_movie = c.media_type is MediaType.MOVIE
         media_id = c.movie_id if is_movie else c.series_id

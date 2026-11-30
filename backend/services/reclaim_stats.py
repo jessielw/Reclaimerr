@@ -14,7 +14,7 @@ from typing import Any, cast
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.core.auto_delete import resolve_auto_delete_policy
+from backend.core.auto_delete import pressure_rule_ids, resolve_auto_delete_policy
 from backend.core.utils.datetime_utils import ensure_utc
 from backend.database.models import (
     GeneralSettings,
@@ -103,7 +103,7 @@ async def load_auto_delete_inputs(
 ) -> AutoDeleteInputs:
     """Load what ``resolve_auto_delete_policy`` needs besides the candidate."""
     settings_row = (await db.execute(select(GeneralSettings))).scalars().first()
-    ids = set(rule_ids)
+    ids = set(rule_ids) - pressure_rule_ids(settings_row)
     rule_actions_by_id: dict[int, dict[str, Any] | None] = {}
     if ids:
         rule_actions_by_id = {

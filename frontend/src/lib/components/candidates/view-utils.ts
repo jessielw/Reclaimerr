@@ -205,6 +205,10 @@ export const newestCandidateCreatedAt = (
   return newest;
 };
 
+const isPressureState = (entry: ReclaimCandidateEntry): boolean =>
+  entry.auto_delete_state === "waiting_for_disk_pressure" ||
+  entry.auto_delete_state === "disk_pressure_paused";
+
 export const earliestAutoDeleteEntry = (
   entries: ReclaimCandidateEntry[],
 ): ReclaimCandidateEntry | null => {
@@ -213,7 +217,13 @@ export const earliestAutoDeleteEntry = (
   );
   if (activeEntries.length === 0) return entries[0] ?? null;
 
-  return activeEntries.reduce((earliest, entry) =>
+  const scheduledEntries = activeEntries.filter(
+    (entry) => entry.scheduled_deletion_at || !isPressureState(entry),
+  );
+  const timingEntries = scheduledEntries.length
+    ? scheduledEntries
+    : activeEntries;
+  return timingEntries.reduce((earliest, entry) =>
     candidateDateEpoch(
       entry.scheduled_deletion_at ?? entry.auto_delete_eligible_at,
     ) <
@@ -261,6 +271,13 @@ export const candidateAutoDeleteLabel = (
   }
   if (entry.auto_delete_state === "postponed") {
     return `Postponed until ${formatDate(entry.auto_delete_eligible_at)}`;
+  }
+  if (isPressureState(entry)) {
+    const status =
+      entry.auto_delete_state === "disk_pressure_paused"
+        ? "Pressure cleanup paused"
+        : "Waiting for disk pressure";
+    return `${status} · Review deadline ${formatDate(entry.auto_delete_eligible_at)}`;
   }
   const eligibleAt = candidateDateEpoch(entry.auto_delete_eligible_at);
   const remainingMs = eligibleAt - Date.now();

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 StorageCapacityMode = Literal["auto", "include", "exclude"]
 
@@ -91,3 +91,40 @@ class StorageResponse(BaseModel):
     # one line per Arr that could not be reached; the rest of the page is still
     # accurate for whatever did answer
     errors: list[str]
+
+
+GIB = 1024**3
+
+
+class StoragePressureSource(BaseModel):
+    service_type: Literal["local", "radarr", "sonarr"]
+    service_config_id: int | None = Field(default=None, ge=0)
+    path: str = Field(min_length=1, max_length=4096)
+
+    @model_validator(mode="after")
+    def check_source(self):
+        if (self.service_type == "local") != (self.service_config_id is None):
+            raise ValueError("Select a local path or an Arr instance and mount")
+        return self
+
+
+class StoragePressurePolicy(BaseModel):
+    enabled: bool = False
+    source: StoragePressureSource
+    unit: Literal["gib", "percent"]
+    start: float = Field(gt=0, allow_inf_nan=False)
+    target: float = Field(gt=0, allow_inf_nan=False)
+    rule_ids: list[int] = Field(max_length=100)
+    library_ids: list[int] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def check_policy(self):
+        if self.enabled and not self.rule_ids:
+            raise ValueError("Select at least one cleanup rule")
+        if self.target <= self.start:
+            raise ValueError("Recovery target must exceed the start threshold")
+        if self.unit == "percent" and self.target > 100:
+            raise ValueError("Recovery target cannot exceed 100%")
+        if any(i <= 0 for i in self.rule_ids + self.library_ids):
+            raise ValueError("Select valid cleanup rules and libraries")
+        return self

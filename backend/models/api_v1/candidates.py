@@ -5,12 +5,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from backend.core.auto_delete import AutoDeletePolicyState
 from backend.enums import MediaType
 from backend.models.cleanup import CandidateDeletionBlocker, CandidateScope
 
-AutoDeleteState = Literal[
-    "disabled", "scheduled", "eligible", "postponed", "canceled", "blocked"
-]
+AutoDeleteState = Literal[AutoDeletePolicyState, "blocked"]
 
 
 class CandidateStatusResponse(BaseModel):

@@ -423,6 +423,12 @@ class GeneralSettings(Base):
     storage_mount_overrides: Mapped[dict[str, bool]] = mapped_column(
         JSON, default_factory=dict
     )
+    storage_pressure_policy: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, default=None
+    )
+    storage_pressure_last_run: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, default=None
+    )
 
     # cleanup and tagging settings
     worker_poll_min_seconds: Mapped[float | None] = mapped_column(Float, default=None)

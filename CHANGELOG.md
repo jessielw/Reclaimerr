@@ -6,9 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased] - 2026-11-28
 
+### Added
+
+- **Storage → Disk-pressure cleanup** can reclaim space from one filesystem until it reaches a recovery threshold. Preview the oldest-first order for movie versions and whole series, and use **Stop after current item** to end an active run. #564
+
 ### Fixed
 
 - SMTP not working on Windows bundle.
+- Disk-pressure cleanup stops if it cannot verify the oldest-first order or if an authorizing rule changes before a deletion. Pressure-only candidates show the policy status alongside their review deadline. #564
 
 ## [0.6.20] - 2026-11-27
 

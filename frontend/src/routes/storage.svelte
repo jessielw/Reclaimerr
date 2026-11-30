@@ -5,6 +5,7 @@
   import { get_api, put_api } from "$lib/api";
   import { auth } from "$lib/stores/auth";
   import ErrorBox from "$lib/components/error-box.svelte";
+  import StoragePressure from "$lib/components/storage-pressure.svelte";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import { formatFileSize } from "$lib/utils/formatters";
@@ -125,6 +126,10 @@
             </p>
           {/each}
         </div>
+      {/if}
+
+      {#if $auth.user?.role === "admin"}
+        <StoragePressure mounts={data.mounts} refreshedAt={lastUpdated} />
       {/if}
 
       <!-- headline totals -->

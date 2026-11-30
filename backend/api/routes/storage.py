@@ -2,29 +2,36 @@ from __future__ import annotations
 
 import json
 from typing import Annotated, Any
+from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio.session import AsyncSession
 
 from backend.core.auth import require_admin, require_page_access
+from backend.core.auto_delete import pressure_rule_ids
+from backend.core.workflow_locks import candidate_workflow_lock
 from backend.database import get_db
 from backend.database.models import (
     GeneralSettings,
     Movie,
     ReclaimCandidate,
     ReclaimHistory,
+    ReclaimRule,
     Series,
     ServiceConfig,
+    ServiceMediaLibrary,
     User,
 )
 from backend.enums import MediaType, PageAccess, Service
 from backend.models.storage import (
+    GIB,
     StorageInstanceUsage,
     StorageLibraryTotals,
     StorageMount,
     StorageMountSource,
     StorageMountUpdate,
+    StoragePressurePolicy,
     StorageReclaimable,
     StorageReclaimed,
     StorageResponse,
@@ -32,8 +39,149 @@ from backend.models.storage import (
 from backend.services.arr_disk import load_arr_disk_space
 from backend.services.arr_readd import READD_ACTION
 from backend.services.reclaimable import non_reclaiming_candidate_totals
+from backend.services.storage_pressure import (
+    PressureRun,
+    PressureUnavailable,
+    active_pressure_run,
+    pressure_policy,
+    read_pressure_disk,
+    supported_pressure_rule,
+)
 
 router = APIRouter(prefix="/api", tags=["storage"])
+
+
+@router.get("/storage/pressure/run")
+async def get_storage_pressure_run(
+    _admin: Annotated[User, Depends(require_admin)],
+) -> PressureRun | None:
+    return active_pressure_run()
+
+
+@router.post("/storage/pressure/run/{run_id}/stop")
+async def stop_storage_pressure_run(
+    run_id: UUID,
+    _admin: Annotated[User, Depends(require_admin)],
+) -> PressureRun:
+    run = active_pressure_run()
+    if run is None or run.id != run_id:
+        raise HTTPException(409, "This disk-pressure run has already finished.")
+    run.stop_requested = True
+    return run
+
+
+@router.get("/storage/pressure")
+async def get_storage_pressure(
+    _admin: Annotated[User, Depends(require_admin)],
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    settings = await db.scalar(select(GeneralSettings).limit(1))
+    try:
+        policy = pressure_policy(settings)
+    except PressureUnavailable as exc:
+        raise HTTPException(409, str(exc)) from exc
+    selected = pressure_rule_ids(settings)
+    rules = (await db.scalars(select(ReclaimRule).order_by(ReclaimRule.name))).all()
+    libraries = (
+        await db.scalars(
+            select(ServiceMediaLibrary)
+            .where(ServiceMediaLibrary.selected.is_(True))
+            .order_by(ServiceMediaLibrary.library_name)
+        )
+    ).all()
+    return {
+        "policy": policy,
+        "last_run": settings.storage_pressure_last_run if settings else None,
+        "rules": [
+            {
+                "id": rule.id,
+                "name": rule.name,
+                "available": supported_pressure_rule(rule),
+                "enabled": rule.enabled,
+            }
+            for rule in rules
+            if rule.id in selected or supported_pressure_rule(rule)
+        ],
+        "libraries": [
+            {"id": library.id, "name": library.library_name} for library in libraries
+        ],
+    }
+
+
+async def _validate_storage_pressure_selection(
+    db: AsyncSession, policy: StoragePressurePolicy
+) -> None:
+    if not policy.rule_ids:
+        raise HTTPException(422, "Select at least one cleanup rule.")
+    rules = (
+        await db.scalars(select(ReclaimRule).where(ReclaimRule.id.in_(policy.rule_ids)))
+    ).all()
+    if {rule.id for rule in rules if supported_pressure_rule(rule)} != set(
+        policy.rule_ids
+    ):
+        raise HTTPException(
+            422,
+            "Select automatic movie-version or whole-series Delete rules "
+            "with no disk-space conditions.",
+        )
+    libraries = set(
+        (
+            await db.scalars(
+                select(ServiceMediaLibrary.id).where(
+                    ServiceMediaLibrary.id.in_(policy.library_ids),
+                    ServiceMediaLibrary.selected.is_(True),
+                )
+            )
+        ).all()
+    )
+    if libraries != set(policy.library_ids):
+        raise HTTPException(422, "Select currently monitored libraries.")
+
+
+@router.put("/storage/pressure")
+async def save_storage_pressure(
+    policy: StoragePressurePolicy,
+    _admin: Annotated[User, Depends(require_admin)],
+    db: AsyncSession = Depends(get_db),
+) -> StoragePressurePolicy:
+    async with candidate_workflow_lock:
+        if policy.enabled:
+            await _validate_storage_pressure_selection(db, policy)
+            try:
+                disk = await read_pressure_disk(policy.source)
+            except Exception as exc:
+                raise HTTPException(
+                    422, "The selected filesystem could not be verified."
+                ) from exc
+            if policy.unit == "gib" and policy.target > disk.total / GIB:
+                raise HTTPException(
+                    422, "The recovery target exceeds filesystem capacity."
+                )
+        settings = await db.scalar(select(GeneralSettings).limit(1))
+        if settings is None:
+            settings = GeneralSettings()
+            db.add(settings)
+        settings.storage_pressure_policy = policy.model_dump(mode="json")
+        await db.commit()
+    return policy
+
+
+@router.post("/storage/pressure/preview")
+async def get_storage_pressure_preview(
+    policy: StoragePressurePolicy,
+    _admin: Annotated[User, Depends(require_admin)],
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    from backend.tasks.cleanup import preview_storage_pressure
+
+    await _validate_storage_pressure_selection(db, policy)
+    await db.rollback()
+    try:
+        return await preview_storage_pressure(policy)
+    except Exception as exc:
+        raise HTTPException(
+            422, "The selected filesystem or candidate inventory could not be verified."
+        ) from exc
 
 
 def _override_key(service_type: str, config_id: int, path: str) -> str:
