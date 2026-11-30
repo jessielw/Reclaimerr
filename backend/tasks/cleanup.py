@@ -9838,18 +9838,10 @@ async def _delete_movie_version_files_via_radarr(
     *,
     approved_by: str,
     radarr_clients: dict[int, RadarrClient],
+    remove_empty_arr_entry: bool = False,
+    add_import_exclusion: bool = False,
 ) -> int:
-    """Delete individual files from a Radarr entry, leaving the entry in place.
-
-    This is the route for a candidate that selects only some of the files under
-    one Radarr movie. A whole-movie delete would take the rest with it, so
-    before this existed the only option was the media server - and with media
-    server fallback switched off the candidate simply failed forever. The Radarr
-    entry is deliberately kept and no import exclusion is added, because the
-    movie still has files.
-
-    Returns 1 when the files were removed, 0 otherwise.
-    """
+    """Delete selected Radarr files and optionally remove a verified empty entry."""
     async with async_db() as db:
         movie = (
             await db.execute(select(Movie).where(Movie.id == movie_id))
@@ -9893,8 +9885,7 @@ async def _delete_movie_version_files_via_radarr(
             LOG.info(
                 f"Deleted {len(file_ids)} file(s) for '{title}' via Radarr "
                 f"(config_id={config_id}, arr_id={arr_movie_id}, "
-                f"file_ids={file_ids}) - Radarr entry kept, other versions "
-                "left in place"
+                f"file_ids={file_ids})"
             )
         except PlaybackDeferred:
             raise
@@ -9958,6 +9949,28 @@ async def _delete_movie_version_files_via_radarr(
     )
     rescan_by_config: dict[int, set[int]] = {}
     for config_id, arr_movie_id in file_ids_by_ref:
+        if remove_empty_arr_entry:
+            client = radarr_clients[config_id]
+            try:
+                if not await client.get_movie_files(arr_movie_id):
+                    await client.delete_movies(
+                        [arr_movie_id],
+                        delete_files=False,
+                        add_import_exclusion=add_import_exclusion,
+                    )
+                    LOG.info(
+                        f"Removed empty Radarr entry for '{title}' "
+                        f"(config_id={config_id}, arr_id={arr_movie_id})"
+                    )
+                    continue
+            except Exception as exc:
+                # The files are already removed and recorded. A failed check or
+                # entry removal must not turn that into a failed file deletion.
+                LOG.warning(
+                    f"Could not check or remove empty Radarr entry for '{title}' "
+                    f"(config_id={config_id}, arr_id={arr_movie_id}): "
+                    f"{describe_exception(exc)}"
+                )
         rescan_by_config.setdefault(config_id, set()).add(arr_movie_id)
     await _best_effort_radarr_rescan(
         rescan_by_config,
@@ -10317,6 +10330,8 @@ async def _delete_movie_candidates(
         movie_id: int,
         selected_version_ids: set[int],
         matched_refs: set[tuple[int, int]],
+        *,
+        require_unique_matches: bool = False,
     ) -> tuple[dict[tuple[int, int], list[int]], set[int]] | None:
         """Line the selected versions up against Radarr's own movie-file records.
 
@@ -10330,6 +10345,9 @@ async def _delete_movie_candidates(
         asked for. A Radarr file that no version describes is left alone rather
         than treated as an error: Radarr simply knows about something the media
         server has not indexed.
+
+        With `require_unique_matches`, each selected physical file must map to
+        exactly one Radarr file record.
         """
         version_info = version_info_by_movie.get(movie_id, {})
         if not version_info:
@@ -10361,11 +10379,21 @@ async def _delete_movie_candidates(
                 return None
 
             ref_file_ids: list[int] = []
+            seen_file_ids: set[int] = set()
             for entry in arr_files:
-                entry_id = _coerce_int(entry.get("id"))
+                raw_id = entry.get("id")
+                entry_id = _coerce_int(raw_id)
                 entry_path = entry.get("path")
                 if entry_id is None or not isinstance(entry_path, str):
                     return None
+                if require_unique_matches and (
+                    type(raw_id) is not int
+                    or entry_id <= 0
+                    or not entry_path.strip()
+                    or entry_id in seen_file_ids
+                ):
+                    return None
+                seen_file_ids.add(entry_id)
                 owners = {
                     version_id
                     for version_id, (version_path, version_service) in (
@@ -10389,8 +10417,12 @@ async def _delete_movie_candidates(
                 if not owners:
                     continue
                 if owners <= covered:
+                    if require_unique_matches and accounted_versions & owners:
+                        return None
                     ref_file_ids.append(entry_id)
                     accounted_versions |= owners
+                elif require_unique_matches and owners & covered:
+                    return None
             if ref_file_ids:
                 file_ids_by_ref[(config_id, arr_movie_id)] = sorted(set(ref_file_ids))
 
@@ -10465,6 +10497,9 @@ async def _delete_movie_candidates(
     file_cand_ids_by_movie: dict[int, list[int]] = {}
     # movies already checked for a per-file route, so Radarr is asked once
     file_route_checked: set[int] = set()
+    remove_if_empty_candidates: dict[
+        int, dict[tuple[int, int], list[ReclaimCandidate]]
+    ] = {}
 
     if radarr_clients:
         for cand in version_candidates:
@@ -10494,7 +10529,23 @@ async def _delete_movie_candidates(
                 eligible_refs,
                 allowed_config_ids,
             )
-            cand_action = movie_arr_action.get(cand.movie_id or 0, "delete")
+            cand_action = movie_arr_action.get(cand.movie_id, "delete")
+            if (
+                matched
+                and cand_action == "remove_if_empty"
+                and None not in candidate_version_ids_by_movie[cand.movie_id]
+            ):
+                if len(matched) == 1:
+                    ref = next(iter(matched))
+                    remove_if_empty_candidates.setdefault(cand.movie_id, {}).setdefault(
+                        ref, []
+                    ).append(cand)
+                else:
+                    await _mark_candidate_delete_failure(
+                        cand.id,
+                        "Multiple Radarr entries match the selected movie version",
+                    )
+                continue
             if matched and cand_action in UNMONITOR_LIKE_ARR_ACTIONS:
                 # version-level unmonitor: Radarr un-monitors the whole movie;
                 # file deletion (if any - "unmonitor_only" skips it) is scoped
@@ -10577,6 +10628,54 @@ async def _delete_movie_candidates(
         unmatched_version_candidates = list(version_candidates)
         for candidate in candidates:
             record_unmatched_radarr_candidate(candidate)
+
+    for movie_id, candidates_by_ref in remove_if_empty_candidates.items():
+        plans: list[tuple[list[int], dict[tuple[int, int], list[int]], set[int]]] = []
+        planned_versions: set[int] = set()
+        for ref, scoped_candidates in candidates_by_ref.items():
+            candidate_ids = [candidate.id for candidate in scoped_candidates]
+            selected = {
+                candidate.movie_version_id
+                for candidate in scoped_candidates
+                if candidate.movie_version_id is not None
+            }
+            resolved = await _resolve_radarr_file_ids(
+                movie_id, selected, {ref}, require_unique_matches=True
+            )
+            if resolved is None:
+                config_id, arr_movie_id = ref
+                await _mark_candidate_delete_failures(
+                    candidate_ids,
+                    "Could not verify the selected movie file(s) in Radarr "
+                    f"(config_id={config_id}, arr_id={arr_movie_id})",
+                )
+                continue
+            file_ids_by_ref, file_version_ids = resolved
+            if planned_versions & file_version_ids:
+                await _mark_candidate_delete_failures(
+                    (
+                        candidate.id
+                        for group in candidates_by_ref.values()
+                        for candidate in group
+                    ),
+                    "Multiple Radarr entries match the same selected movie file",
+                )
+                break
+            planned_versions.update(file_version_ids)
+            plans.append((candidate_ids, file_ids_by_ref, file_version_ids))
+        else:
+            for candidate_ids, file_ids_by_ref, file_version_ids in plans:
+                if await _delete_movie_version_files_via_radarr(
+                    movie_id,
+                    candidate_ids,
+                    file_version_ids,
+                    file_ids_by_ref,
+                    approved_by=approved_by,
+                    radarr_clients=radarr_clients,
+                    remove_empty_arr_entry=True,
+                    add_import_exclusion=add_arr_import_exclusions_on_delete,
+                ):
+                    deleted_count += len(candidate_ids)
 
     # Partial version selections Radarr can satisfy file by file, without
     # touching the movie entry or needing the media server.

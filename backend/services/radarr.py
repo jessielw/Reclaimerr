@@ -627,12 +627,16 @@ class RadarrClient:
             params={"movieId": movie_id},
             timeout=60,
         )
-        if not isinstance(data, list):
+        if (
+            status_code != 200
+            or not isinstance(data, list)
+            or any(not isinstance(entry, Mapping) for entry in data)
+        ):
             raise ValueError(
                 f"Invalid response getting movie files for movie {movie_id} "
                 f"(status: {status_code})"
             )
-        return [dict(entry) for entry in data if isinstance(entry, Mapping)]
+        return [dict(entry) for entry in data]
 
     async def get_import_history(
         self, page_size: int = 1000
