@@ -192,6 +192,7 @@ class NotificationSetting(Base):
 
     # notification types
     new_cleanup_candidates: Mapped[bool] = mapped_column(Boolean, default=False)
+    cleanup_files_removed: Mapped[bool] = mapped_column(Boolean, default=False)
     request_approved: Mapped[bool] = mapped_column(Boolean, default=False)
     request_declined: Mapped[bool] = mapped_column(Boolean, default=False)
     admin_message: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -422,6 +423,12 @@ class GeneralSettings(Base):
     # Storage-page capacity choices, keyed by Arr instance and mount path.
     storage_mount_overrides: Mapped[dict[str, bool]] = mapped_column(
         JSON, default_factory=dict
+    )
+    storage_pressure_policy: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, default=None
+    )
+    storage_pressure_last_run: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, default=None
     )
 
     # cleanup and tagging settings

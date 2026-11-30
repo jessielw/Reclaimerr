@@ -56,6 +56,24 @@ The deletion flow is:
 
 See [Deletion Flow](deletion-flow.md) for the full routing order and delete modes.
 
+### Disk-pressure cleanup
+
+Open **Storage → Disk-pressure cleanup** as an administrator. Select one local filesystem or one mount reported by a specific Radarr or Sonarr instance. A local filesystem can cover both services when Reclaimerr can resolve their file paths on that filesystem. An Arr mount covers files verified through that same instance.
+
+To use a local filesystem, add its directory to `STORAGE_PRESSURE_LOCAL_ROOTS` and restart Reclaimerr. Use paths as seen by the Reclaimerr process, such as `/media` in Docker or `D:/Media` on Windows. Each directory you plan to select needs its own entry. To keep an existing local policy active after upgrading, include the path already saved in the policy. Without that entry, scheduled pressure cleanup skips the run. See [Environment Variables](../reference/environment-variables.md#backend-settings) for the setting format.
+
+1. Choose a start threshold and a higher recovery target, in GiB or percent free.
+2. Select automatic movie-version or whole-series rules using the **Delete** Arr action. Put the free-space threshold in the policy and use the rule for media eligibility. For a new rule, leave the rule disabled until you save the policy. Optionally limit the policy to selected libraries.
+3. Preview the order and estimated size. Enable and save the policy when ready, then check the **Delete cleanup candidates** schedule in Tasks.
+
+Selected rules authorize automatic deletion only through the pressure policy, including when it is paused. Removing a rule from the policy returns it to ordinary automatic cleanup. Independent rules can continue to authorize ordinary cleanup.
+
+After ordinary cleanup, the task starts pressure cleanup if measured free space is below the start threshold. It checks protections, review periods, playback, and the Arr file inventory before each deletion. Movie copies are ordered by the current file's Arr import date. Whole series use the newest import date across all verified episode files. Whole-series operations require a single Sonarr entry and agreement between the media-server and Sonarr file inventories.
+
+The task remeasures free space after each target. It stops when it reaches the recovery target, runs out of eligible targets, cannot verify the next step, or confirms a deletion without a measurable increase in free space. A new scheduled run checks the start threshold again. Preview sizes are estimates. The Storage page shows the last run's measurements and stop reason. This policy coordinates cleanup within one Reclaimerr instance.
+
+The run stops before deleting if it cannot verify the oldest-first order. An edit to an authorizing rule also stops the run if it invalidates a queued deletion. During an active run, select **Stop after current item** in Storage to finish and verify any deletion already underway. Future scheduled runs still follow the saved policy. **Candidates** shows the review deadline and whether a pressure-only candidate is waiting for disk pressure or the policy is paused.
+
 ## Manual Vs Scheduled Runs
 
 - Manual runs are available for most tasks, but they still respect task-level guards.

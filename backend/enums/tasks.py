@@ -48,6 +48,7 @@ class NotificationChannel(StrEnum):
 
 class NotificationType(StrEnum):
     NEW_CLEANUP_CANDIDATES = auto()
+    CLEANUP_FILES_REMOVED = auto()
     REQUEST_APPROVED = auto()
     REQUEST_DECLINED = auto()
     ADMIN_MESSAGE = auto()

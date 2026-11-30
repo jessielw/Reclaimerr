@@ -8,6 +8,10 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from test_delete_request_scheduling import seed_request
+from test_movie_version_radarr_delete_routing import (
+    _patch_services,
+    _seed_movie_version_case,
+)
 from test_scheduled_deletions import database, due_job, seed
 
 from backend.api.routes.v1 import router
@@ -16,6 +20,8 @@ from backend.database import get_db
 from backend.database.models import (
     ApiToken,
     BackgroundJob,
+    GeneralSettings,
+    MovieArrRef,
     MovieVersion,
     ReclaimCandidate,
     ScheduledDeletion,
@@ -23,9 +29,15 @@ from backend.database.models import (
     SupplementalMediaMatch,
 )
 from backend.enums import BackgroundJobStatus, MediaType, Service
-from backend.jobs import candidate_file_ops
+from backend.jobs import candidate_file_ops, queue
 from backend.models.jobs import CandidateFileOpJobPayload
-from backend.services import delete_request_workflow, schedule_workflow
+from backend.services import (
+    delete_request_workflow,
+    schedule_workflow,
+    scheduled_deletion_notices,
+)
+from backend.services.radarr import RadarrClient
+from backend.tasks import cleanup
 
 WHEN = "2099-06-01T12:30:00-04:00"
 REQUESTS = "/api/v1/delete-requests"
@@ -223,6 +235,191 @@ async def test_token_lookup_schedules_exact_movie_version_and_recovers_after_rev
         assert (
             await client.get(f"{SCHEDULES}?active_only=false", headers=manager)
         ).json()["total"] == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "hd",
+        "4k",
+        "protected_sibling",
+        "unindexed_sibling",
+        "ambiguous_entries",
+        "ambiguous_files",
+        "missing_file",
+        "invalid_recheck",
+    ],
+)
+async def test_schedule_movie_version_remove_if_empty(monkeypatch, scenario):
+    hd_path = "/hd/Movie/1080p.mkv"
+    four_k_path = (
+        "/hd/Movie/4k.mkv" if scenario == "protected_sibling" else "/4k/Movie/4k.mkv"
+    )
+    hd_files = [{"id": 501, "path": hd_path}]
+    if scenario == "protected_sibling":
+        hd_files.append({"id": 502, "path": four_k_path})
+    if scenario == "unindexed_sibling":
+        hd_files.append({"id": 503, "path": "/hd/Movie/unindexed.mkv"})
+    if scenario == "ambiguous_files":
+        hd_files.append({"id": 503, "path": hd_path})
+    if scenario == "missing_file":
+        hd_files.clear()
+
+    class MockRadarrClient(RadarrClient):
+        pass
+
+    def radarr_client(files, *, invalid_recheck=False):
+        client = MockRadarrClient(api_key="test", base_url="http://radarr.invalid")
+
+        async def response(method, endpoint, **kwargs):
+            if (method, endpoint) == ("GET", "moviefile"):
+                if invalid_recheck and not files:
+                    return 200, [None]
+                return 200, list(files)
+            if (method, endpoint) == ("DELETE", "moviefile/bulk"):
+                ids = kwargs["json"]["movieFileIds"]
+                files[:] = [row for row in files if row["id"] not in ids]
+                return 204, None
+            if (method, endpoint) == ("DELETE", "movie/editor"):
+                return 200, None
+            assert (method, endpoint) == ("POST", "command")
+            return 201, None
+
+        request = AsyncMock(side_effect=response)
+        monkeypatch.setattr(client, "_make_request", request)
+        return client, request
+
+    hd_client, hd_request = radarr_client(
+        hd_files, invalid_recheck=scenario == "invalid_recheck"
+    )
+    four_k_client, four_k_request = radarr_client([{"id": 504, "path": four_k_path}])
+    load_playback_guard = candidate_file_ops.PlaybackGuard.load
+    monkeypatch.setattr(cleanup, "_dispatch_reclaim_event", AsyncMock())
+    monkeypatch.setattr(cleanup, "record_operations", AsyncMock())
+    monkeypatch.setattr(cleanup, "persist_operation_details", AsyncMock())
+    monkeypatch.setattr(
+        scheduled_deletion_notices, "notify_schedule_creator", AsyncMock()
+    )
+
+    async with api(monkeypatch) as (client, factory):
+        monkeypatch.setattr(
+            candidate_file_ops.PlaybackGuard,
+            "load",
+            AsyncMock(side_effect=load_playback_guard),
+        )
+        async with factory() as db:
+            movie_id, _, hd_config_id = await _seed_movie_version_case(
+                db,
+                version_paths=[hd_path, four_k_path],
+                candidate_version_indexes=[],
+                arr_movie_path="/hd/Movie",
+                protected_version_indexes=[1]
+                if scenario == "protected_sibling"
+                else [],
+            )
+            settings = (await db.scalars(select(GeneralSettings))).one()
+            settings.default_arr_delete_behavior = "remove_if_empty"
+            settings.add_arr_import_exclusions_on_delete = scenario != "4k"
+            four_k_config = ServiceConfig(
+                service_type=Service.RADARR,
+                base_url="http://radarr-4k.invalid",
+                api_key="test",
+                name="4K Radarr",
+                enabled=True,
+            )
+            db.add(four_k_config)
+            await db.flush()
+            four_k_config_id = four_k_config.id
+            db.add(
+                MovieArrRef(
+                    movie_id=movie_id,
+                    service_config_id=four_k_config_id,
+                    arr_movie_id=66,
+                    arr_movie_path="/hd/Movie"
+                    if scenario == "ambiguous_entries"
+                    else "/4k/Movie",
+                    tmdb_id=101,
+                )
+            )
+            version_ids = list(
+                await db.scalars(select(MovieVersion.id).order_by(MovieVersion.id))
+            )
+            _, headers = await token(db, "scheduled_deletions:manage")
+            await db.commit()
+
+        _patch_services(
+            monkeypatch, {hd_config_id: hd_client, four_k_config_id: four_k_client}
+        )
+        selected_index = int(scenario == "4k")
+        selected_id = version_ids[selected_index]
+        created = await client.post(
+            SCHEDULES,
+            headers=headers,
+            json={
+                "media_type": "movie",
+                "media_id": movie_id,
+                "movie_version_id": selected_id,
+                "scheduled_at": WHEN,
+            },
+        )
+        assert created.status_code == 201, created.text
+        schedule_id = created.json()["id"]
+        async with factory() as db:
+            due = await due_job(db, schedule_id)
+        job = await queue.claim_next_background_job("test")
+        assert job is not None and job.id == due.id
+        result = await candidate_file_ops.run_candidate_file_op_job(
+            job.id, CandidateFileOpJobPayload.model_validate(job.payload)
+        )
+        status = await client.get(f"{SCHEDULES}/{schedule_id}", headers=headers)
+        assert status.status_code == 200
+        async with factory() as db:
+            remaining = list(
+                await db.scalars(select(MovieVersion.id).order_by(MovieVersion.id))
+            )
+            assert await db.scalar(select(ReclaimCandidate.id)) is None
+
+        request, other_request = (
+            (four_k_request, hd_request)
+            if selected_index
+            else (hd_request, four_k_request)
+        )
+        other_request.assert_not_awaited()
+        failure_message = {
+            "ambiguous_entries": "Multiple Radarr entries match",
+            "ambiguous_files": "Could not verify the selected movie file",
+            "missing_file": "Could not verify the selected movie file",
+        }.get(scenario)
+        calls = request.await_args_list
+        if failure_message:
+            assert status.json()["state"] == "failed"
+            assert failure_message in status.json()["last_error"]
+            assert result["failed"] == 1
+            assert remaining == version_ids
+            assert all(call.args[0] == "GET" for call in calls)
+            return
+
+        assert status.json()["state"] == "completed"
+        assert result["succeeded"] == 1
+        assert remaining == [version_ids[1 - selected_index]]
+        assert [call.args for call in calls[:3]] == [
+            ("GET", "moviefile"),
+            ("DELETE", "moviefile/bulk"),
+            ("GET", "moviefile"),
+        ]
+        assert calls[1].kwargs["json"] == {
+            "movieFileIds": [504 if selected_index else 501]
+        }
+        if scenario in {"hd", "4k"}:
+            assert [call.args for call in calls[3:]] == [("DELETE", "movie/editor")]
+            assert calls[3].kwargs["json"] == {
+                "movieIds": [66 if selected_index else 55],
+                "deleteFiles": False,
+                "addImportExclusion": not selected_index,
+            }
+        else:
+            assert [call.args for call in calls[3:]] == [("POST", "command")]
 
 
 @pytest.mark.anyio

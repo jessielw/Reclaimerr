@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Collection, Iterable
+from collections.abc import AsyncIterator, Collection, Iterable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
@@ -40,7 +42,14 @@ from backend.database.models import (
     Series,
     User,
 )
-from backend.enums import LogLevel, NotificationChannel, NotificationType, UserRole
+from backend.enums import (
+    LogLevel,
+    MediaType,
+    NotificationChannel,
+    NotificationType,
+    UserRole,
+)
+from backend.models.lifecycle_events import CandidateFileEvent
 from backend.models.settings import normalize_notification_preferences
 from backend.services import email_templates
 from backend.services.admin_notices import create_event_notice
@@ -54,6 +63,7 @@ from backend.services.reclaim_stats import load_reclaim_totals
 from backend.services.smtp import SmtpConfig, build_mailto_url, load_smtp_config
 
 __all__ = [
+    "batch_cleanup_removal_notifications",
     "build_cleanup_notification_context",
     "test_system_email",
     "notify_task_failure",
@@ -63,6 +73,7 @@ __all__ = [
     "notify_all_users",
     "notify_admins",
     "media_event_context",
+    "record_cleanup_file_removal",
     "request_scope_label",
 ]
 
@@ -96,6 +107,7 @@ _APPRISE_ASSET = apprise.AppriseAsset(
 # which is what colours a Discord embed or picks an ntfy/Gotify priority.
 _NOTIFY_TYPES: dict[NotificationType, apprise.NotifyType] = {
     NotificationType.NEW_CLEANUP_CANDIDATES: apprise.NotifyType.INFO,
+    NotificationType.CLEANUP_FILES_REMOVED: apprise.NotifyType.SUCCESS,
     NotificationType.REQUEST_APPROVED: apprise.NotifyType.SUCCESS,
     NotificationType.REQUEST_DECLINED: apprise.NotifyType.WARNING,
     NotificationType.ADMIN_MESSAGE: apprise.NotifyType.WARNING,
@@ -115,6 +127,7 @@ _NOTIFY_TYPES: dict[NotificationType, apprise.NotifyType] = {
 # notice-backed types point at the app root instead.
 _NOTIFICATION_LINKS: dict[NotificationType, tuple[str, str]] = {
     NotificationType.NEW_CLEANUP_CANDIDATES: ("/candidates", "View cleanup candidates"),
+    NotificationType.CLEANUP_FILES_REMOVED: ("/history", "View reclaim history"),
     NotificationType.REQUEST_APPROVED: ("/requests", "View your requests"),
     NotificationType.REQUEST_DECLINED: ("/requests", "View your requests"),
     NotificationType.ADMIN_NEW_DELETE_REQUEST: ("/requests", "View requests"),
@@ -699,6 +712,40 @@ def _compose_body(
     if detail == "compact":
         return title, lead, _DEFAULT_BODY_FORMAT
 
+    if notification_type is NotificationType.CLEANUP_FILES_REMOVED:
+        grouped = defaultdict(list)
+        for removal in context.get("removals", []):
+            grouped[
+                (
+                    removal["media_type"],
+                    removal["tmdb_id"] or removal["title"],
+                    removal["scope"],
+                )
+            ].append(removal)
+
+        lines = []
+        for group in grouped.values():
+            first = group[0]
+            parts = [f"**{first['title']}**"]
+            if first["scope"]:
+                parts.append(first["scope"])
+            sizes = [
+                r["reclaimed_bytes"] for r in group if r["reclaimed_bytes"] is not None
+            ]
+            if sizes:
+                size_label = f"**{_format_bytes(sum(sizes))}**"
+                if len(sizes) < len(group):
+                    size_label += " (known sizes)"
+                parts.append(size_label)
+            else:
+                parts.append("Size unavailable")
+            file_names = dict.fromkeys(r["file_name"] for r in group if r["file_name"])
+            if file_names:
+                parts.append(", ".join(_code(name) for name in file_names))
+            lines.append("- " + _SEPARATOR.join(parts))
+        body = "\n\n".join((lead, "\n".join(lines))) if lines else lead
+        return title, body, _DEFAULT_BODY_FORMAT
+
     if notification_type in {
         NotificationType.REQUEST_APPROVED,
         NotificationType.REQUEST_DECLINED,
@@ -935,6 +982,100 @@ async def build_cleanup_notification_context(
             "total_reclaimable_bytes": total_reclaimable_bytes,
             "candidates": candidates,
         }
+
+
+_cleanup_removals: ContextVar[list[tuple[CandidateFileEvent, int | None]] | None] = (
+    ContextVar("cleanup_removals", default=None)
+)
+
+
+def record_cleanup_file_removal(
+    event: CandidateFileEvent, *, reclaimed_bytes: int | None = None
+) -> None:
+    """Record a committed removal for the current batch notification."""
+    removals = _cleanup_removals.get()
+    if removals is not None and event.action in {"deleted", "unmonitored"}:
+        removals.append((event, reclaimed_bytes))
+
+
+@asynccontextmanager
+async def batch_cleanup_removal_notifications() -> AsyncIterator[None]:
+    """Send one notification for the successful removals in a batch."""
+    if _cleanup_removals.get() is not None:
+        yield
+        return
+
+    removals: list[tuple[CandidateFileEvent, int | None]] = []
+    token = _cleanup_removals.set(removals)
+    try:
+        yield
+    finally:
+        _cleanup_removals.reset(token)
+        if removals:
+            try:
+                await _notify_cleanup_removals(removals)
+            except Exception as exc:
+                LOG.error(f"Failed to send cleanup removal notification: {exc}")
+
+
+async def _notify_cleanup_removals(
+    events: list[tuple[CandidateFileEvent, int | None]],
+) -> None:
+    removals = {}
+    for event, reclaimed_bytes in events:
+        path = (event.path or event.local_path or "").replace("\\", "/")
+        is_file = (
+            event.media_type == MediaType.MOVIE or event.episode_number is not None
+        )
+        title = event.title or "Unknown title"
+        scope = (
+            request_scope_label(None, event.season_number, event.episode_number)
+            if event.season_number is not None or event.episode_number is not None
+            else None
+        )
+        key = (
+            event.media_type,
+            event.tmdb_id or event.candidate_id,
+            title,
+            scope,
+            (path or event.movie_version_id) if is_file else event.candidate_id,
+        )
+        if key in removals and removals[key]["reclaimed_bytes"] is not None:
+            continue
+        removals[key] = {
+            "title": title,
+            "media_type": event.media_type.value,
+            "tmdb_id": event.tmdb_id,
+            "scope": scope,
+            "file_name": path.rsplit("/", 1)[-1] if is_file and path else None,
+            "reclaimed_bytes": reclaimed_bytes,
+        }
+
+    count = len(removals)
+    sizes = [
+        removal["reclaimed_bytes"]
+        for removal in removals.values()
+        if removal["reclaimed_bytes"] is not None
+    ]
+    total = sum(sizes) if sizes else None
+    message = f"Removed **{count}** {_plural(count, 'media item')}"
+    if total is not None:
+        message += f"{_SEPARATOR}**{_format_bytes(total)}** estimated reclaimed"
+        if len(sizes) < count:
+            message += " (known sizes)"
+    else:
+        message += f"{_SEPARATOR}reclaimed space unavailable"
+
+    await notify_all_users(
+        notification_type=NotificationType.CLEANUP_FILES_REMOVED,
+        title="Cleanup Files Removed",
+        message=message,
+        context={
+            "removed_count": count,
+            "total_reclaimed_bytes": total,
+            "removals": list(removals.values()),
+        },
+    )
 
 
 # Apprise sends Telegram legacy Markdown, which has no list syntax, so a "- "
@@ -1434,6 +1575,7 @@ async def notify_all_users(
 def _notification_type_to_field(notification_type: NotificationType) -> str:
     mapping = {
         NotificationType.NEW_CLEANUP_CANDIDATES: "new_cleanup_candidates",
+        NotificationType.CLEANUP_FILES_REMOVED: "cleanup_files_removed",
         NotificationType.REQUEST_APPROVED: "request_approved",
         NotificationType.REQUEST_DECLINED: "request_declined",
         NotificationType.ADMIN_MESSAGE: "admin_message",

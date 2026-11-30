@@ -73,6 +73,7 @@ def _to_item(notification: NotificationSetting, user: User) -> NotificationSetti
         url=notification.url,
         target_email=notification.target_email,
         new_cleanup_candidates=notification.new_cleanup_candidates,
+        cleanup_files_removed=notification.cleanup_files_removed,
         request_approved=notification.request_approved,
         request_declined=notification.request_declined,
         admin_message=notification.admin_message,
@@ -508,6 +509,7 @@ async def create_or_update_notification(
         notification.url = data.url
         notification.target_email = data.target_email
         notification.new_cleanup_candidates = data.new_cleanup_candidates
+        notification.cleanup_files_removed = data.cleanup_files_removed
         notification.request_approved = data.request_approved
         notification.request_declined = data.request_declined
         notification.admin_message = data.admin_message
@@ -558,6 +560,7 @@ async def create_or_update_notification(
             url=data.url,
             target_email=data.target_email,
             new_cleanup_candidates=data.new_cleanup_candidates,
+            cleanup_files_removed=data.cleanup_files_removed,
             request_approved=data.request_approved,
             request_declined=data.request_declined,
             admin_message=data.admin_message,

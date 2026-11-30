@@ -9,8 +9,10 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, TypeAlias, cast
 from uuid import uuid4
@@ -20,7 +22,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only, selectinload
 
-from backend.core.auto_delete import resolve_auto_delete_policy
+from backend.core.auto_delete import pressure_rule_ids, resolve_auto_delete_policy
 from backend.core.auto_delete_diagnostics import (
     COVERAGE_FIELDS,
     AutoDeleteRecorder,
@@ -160,6 +162,7 @@ from backend.models.media import (
     RequesterWatchExplainResponse,
     RequesterWatchRequesterDetail,
 )
+from backend.models.storage import GIB, StoragePressurePolicy
 from backend.services.admin_notices import (
     clear_playback_rule_data_notice,
     clear_seerr_rule_skip_notice,
@@ -184,9 +187,11 @@ from backend.services.media_favorites_cache import media_favorites_snapshot_cach
 from backend.services.media_identity import load_media_identity_ownership
 from backend.services.media_watch_snapshot_cache import media_watch_snapshot_cache
 from backend.services.notifications import (
+    batch_cleanup_removal_notifications,
     build_cleanup_notification_context,
     notify_admins,
     notify_all_users,
+    record_cleanup_file_removal,
 )
 from backend.services.playback_guard import (
     PlaybackGuard,
@@ -218,6 +223,19 @@ from backend.services.scheduled_deletions import (
 from backend.services.seerr_cache import SeerrRequestSnapshot, seerr_snapshot_cache
 from backend.services.selected_playback_history import load_selected_history_snapshot
 from backend.services.sonarr import SonarrClient
+from backend.services.storage_pressure import (
+    PressureDisk,
+    PressureOutsideFilesystem,
+    PressureRun,
+    PressureTarget,
+    PressureUnavailable,
+    plan_pressure_target,
+    pressure_policy,
+    pressure_rule_revision,
+    read_pressure_disk,
+    supported_pressure_rule,
+    track_pressure_run,
+)
 from backend.services.support_history import (
     error_category,
     persist_auto_delete_history,
@@ -317,6 +335,13 @@ class _AutoDeleteRevalidationResult:
     candidate_ids: list[int]
     revalidated_out: int = 0
     playback_unavailable: int = 0
+    authorizing_rules: dict[int, dict[int, str]] = field(default_factory=dict)
+    unavailable_ids: set[int] = field(default_factory=set)
+
+
+_ordinary_auto_delete_exclusions: ContextVar[frozenset[int]] = ContextVar(
+    "ordinary_auto_delete_exclusions", default=frozenset()
+)
 
 
 @dataclass(slots=True)
@@ -480,6 +505,8 @@ def _season_holds_media(season: Season) -> bool:
 async def _load_auto_delete_context(
     db: AsyncSession,
     matched_rule_ids: Iterable[Iterable[int] | None],
+    *,
+    include_pressure_rules: bool = False,
 ) -> tuple[dict[int, dict[str, Any] | None], int, int]:
     """Load everything `resolve_auto_delete_policy` needs, in bulk.
 
@@ -494,6 +521,8 @@ async def _load_auto_delete_context(
     rule_ids = {
         rule_id for rule_ids_ in matched_rule_ids for rule_id in (rule_ids_ or [])
     }
+    if not include_pressure_rules:
+        rule_ids -= pressure_rule_ids(settings_row)
     rule_actions_by_id = {
         rule.id: rule.action
         for rule in (
@@ -530,9 +559,19 @@ def _skip_auto_delete_candidate(
     )
 
 
-async def _select_auto_delete_eligible_candidate_ids() -> tuple[list[int], int, int]:
+async def _select_auto_delete_eligible_candidate_ids(
+    *,
+    pressure_rules: set[int] | None = None,
+    only_id: int | None = None,
+    media_type: MediaType | None = None,
+) -> tuple[list[int], int, int]:
     async with async_db() as db:
-        candidates = (await db.execute(select(ReclaimCandidate))).scalars().all()
+        query = select(ReclaimCandidate)
+        if only_id is not None:
+            query = query.where(ReclaimCandidate.id == only_id)
+        if media_type is not None:
+            query = query.where(ReclaimCandidate.media_type == media_type)
+        candidates = (await db.execute(query)).scalars().all()
         if not candidates:
             return [], 0, 0
 
@@ -541,7 +580,9 @@ async def _select_auto_delete_eligible_candidate_ids() -> tuple[list[int], int, 
             movie_delay_days,
             series_delay_days,
         ) = await _load_auto_delete_context(
-            db, (candidate.matched_rule_ids for candidate in candidates)
+            db,
+            (candidate.matched_rule_ids for candidate in candidates),
+            include_pressure_rules=pressure_rules is not None,
         )
 
         now = datetime.now(UTC)
@@ -552,6 +593,10 @@ async def _select_auto_delete_eligible_candidate_ids() -> tuple[list[int], int, 
         manual_schedules = await active_schedules(db)
         manual_cache = await inventory_cache(db, candidates, manual_schedules)
         for candidate in candidates:
+            if pressure_rules is not None and not pressure_rules.intersection(
+                candidate.matched_rule_ids or []
+            ):
+                continue
             hold = holds.candidate_hold(candidate)
             if hold is not None:
                 blocked_count += 1
@@ -715,6 +760,8 @@ def _record_unavailable_candidate_rule(
 
 async def _revalidate_auto_delete_candidate_ids(
     candidate_ids: Sequence[int],
+    *,
+    pressure_rules: set[int] | None = None,
 ) -> _AutoDeleteRevalidationResult:
     """Re-check watch-sensitive automatic rules against eligible targets.
 
@@ -728,6 +775,11 @@ async def _revalidate_auto_delete_candidate_ids(
         return _AutoDeleteRevalidationResult(candidate_ids=[])
 
     async with async_db() as db:
+        excluded_rules = (
+            pressure_rule_ids(await db.scalar(select(GeneralSettings).limit(1)))
+            if pressure_rules is None
+            else set()
+        )
         candidates = list(
             (
                 await db.execute(
@@ -743,7 +795,9 @@ async def _revalidate_auto_delete_candidate_ids(
             rule_id
             for candidate in candidates
             for rule_id in (candidate.matched_rule_ids or [])
-        }
+        } - excluded_rules
+        if pressure_rules is not None:
+            rule_ids &= pressure_rules
         rules = (
             list(
                 (
@@ -761,6 +815,15 @@ async def _revalidate_auto_delete_candidate_ids(
             else []
         )
         rules_by_id = {rule.id: rule for rule in rules}
+        if pressure_rules is not None:
+            rules_by_id = {
+                rule.id: rule for rule in rules if supported_pressure_rule(rule)
+            }
+        revisions = (
+            {rule.id: pressure_rule_revision(rule) for rule in rules_by_id.values()}
+            if pressure_rules is not None
+            else {}
+        )
 
         applicable_by_candidate: dict[int, set[int]] = {}
         affected: list[ReclaimCandidate] = []
@@ -776,7 +839,9 @@ async def _revalidate_auto_delete_candidate_ids(
                 )
             }
             applicable_by_candidate[candidate.id] = applicable
-            if any(
+            if pressure_rules is not None and not applicable:
+                continue
+            if pressure_rules is not None or any(
                 _rule_uses_watch_sensitive_fields(rules_by_id[rule_id])
                 for rule_id in applicable
             ):
@@ -786,7 +851,11 @@ async def _revalidate_auto_delete_candidate_ids(
                 capture_auto_delete(candidate, "dispatch", "authorized", "authorized")
 
         if not affected:
-            existing_ids = {candidate.id for candidate in candidates}
+            existing_ids = (
+                {candidate.id for candidate in candidates}
+                if pressure_rules is None
+                else passthrough_ids
+            )
             return _AutoDeleteRevalidationResult(
                 candidate_ids=[
                     candidate_id
@@ -838,6 +907,7 @@ async def _revalidate_auto_delete_candidate_ids(
                 ],
                 revalidated_out=len(affected),
                 playback_unavailable=len(affected),
+                unavailable_ids={candidate.id for candidate in affected},
             )
         finally:
             if trace_token is not None:
@@ -879,6 +949,7 @@ async def _revalidate_auto_delete_candidate_ids(
                 ],
                 revalidated_out=len(affected),
                 playback_unavailable=len(affected),
+                unavailable_ids={candidate.id for candidate in affected},
             )
 
         matched_rule_ids_by_target: dict[tuple[str, int], set[int]] = defaultdict(set)
@@ -888,6 +959,8 @@ async def _revalidate_auto_delete_candidate_ids(
                 matched_rule_ids_by_target[target_key].update(record.matched_rule_ids)
 
         retained_ids = set(passthrough_ids)
+        authorizing_rules = {}
+        unavailable_ids = set()
         revalidated_out = 0
         for candidate in affected:
             target_key = _candidate_target_key(candidate)
@@ -896,8 +969,13 @@ async def _revalidate_auto_delete_candidate_ids(
                 if target_key is not None
                 else set()
             )
-            if matched_rule_ids & applicable_by_candidate[candidate.id]:
+            authorized = matched_rule_ids & applicable_by_candidate[candidate.id]
+            if authorized:
                 retained_ids.add(candidate.id)
+                if pressure_rules is not None:
+                    authorizing_rules[candidate.id] = {
+                        rule_id: revisions[rule_id] for rule_id in authorized
+                    }
                 capture_auto_delete(
                     candidate,
                     "dispatch",
@@ -915,6 +993,8 @@ async def _revalidate_auto_delete_candidate_ids(
                     if target_key
                     else set()
                 )
+                if unavailable_rules:
+                    unavailable_ids.add(candidate.id)
                 capture_auto_delete(
                     candidate,
                     "revalidation",
@@ -937,6 +1017,8 @@ async def _revalidate_auto_delete_candidate_ids(
                 preview.metadata.playback_unavailable_count,
                 len(affected),
             ),
+            authorizing_rules=authorizing_rules,
+            unavailable_ids=unavailable_ids,
         )
 
 
@@ -6064,9 +6146,26 @@ async def _scan_with_db_impl(
             return None
 
         LOG.info(f"Found {len(rules)} enabled cleanup rules")
-        existing_candidate_ids = set(
-            (await db.scalars(select(ReclaimCandidate.id))).all()
-        )
+        existing_candidates = (
+            await db.execute(
+                select(
+                    ReclaimCandidate.id,
+                    ReclaimCandidate.movie_id,
+                    ReclaimCandidate.series_id,
+                    ReclaimCandidate.season_id,
+                    ReclaimCandidate.episode_id,
+                    ReclaimCandidate.delete_request_id,
+                )
+            )
+        ).all()
+        existing_candidate_ids = {row.id for row in existing_candidates}
+        # Movie versions share a title in the alert. A newly matched version
+        # should not announce a movie that was already a cleanup candidate.
+        existing_notification_targets = {
+            (row.movie_id, row.series_id, row.season_id, row.episode_id)
+            for row in existing_candidates
+            if row.delete_request_id is None
+        }
 
         favorites_ready, favorites_error = await _ensure_favorites_snapshot_if_enabled(
             db
@@ -6402,7 +6501,15 @@ async def _scan_with_db_impl(
         lifecycle_event_ids = await reconcile_candidate_schedule_events(db)
         if created_candidate_ids is not None and created_candidates:
             created_candidate_ids.extend(
-                candidate.id for candidate in created_candidates
+                candidate.id
+                for candidate in created_candidates
+                if (
+                    candidate.movie_id,
+                    candidate.series_id,
+                    candidate.season_id,
+                    candidate.episode_id,
+                )
+                not in existing_notification_targets
             )
         await db.commit()
         for lifecycle_event_id in lifecycle_event_ids:
@@ -8078,7 +8185,7 @@ def _candidate_arr_config_ids(
     matched_rules = [
         rules[rule_id]
         for rule_id in candidate.matched_rule_ids or []
-        if rule_id in rules
+        if rule_id in rules and rule_id not in _ordinary_auto_delete_exclusions.get()
     ]
     if not matched_rules:
         return None
@@ -8115,7 +8222,7 @@ def _get_arr_action(
     matched_rules = [
         (rule_id, rules[rule_id])
         for rule_id in candidate.matched_rule_ids or []
-        if rule_id in rules
+        if rule_id in rules and rule_id not in _ordinary_auto_delete_exclusions.get()
     ]
     matched_rule_ids = [rule_id for rule_id, _rule in matched_rules]
     matched_arr_actions = {
@@ -8154,7 +8261,9 @@ def _quality_profile_target(
     When several matched rules ask for a profile change, the lowest rule id
     wins, so the outcome does not depend on dictionary ordering.
     """
-    for rule_id in sorted(matched_rule_ids):
+    for rule_id in sorted(
+        set(matched_rule_ids) - _ordinary_auto_delete_exclusions.get()
+    ):
         rule = rules.get(rule_id)
         if rule is None:
             continue
@@ -8176,6 +8285,8 @@ def _matched_rule_ids_should_move_instead_of_delete(
 ) -> bool:
     """Return True when any matched rule ID chooses move over delete."""
     for rule_id in matched_rule_ids:
+        if rule_id in _ordinary_auto_delete_exclusions.get():
+            continue
         rule = rules.get(rule_id)
         if (
             rule is not None
@@ -8565,9 +8676,360 @@ async def _sync_expected_arr_tags(
 #             raise
 
 
+@dataclass
+class _PressureDispatch:
+    policy: StoragePressurePolicy
+    initial_disk: PressureDisk
+    target: PressureTarget
+    authorizing_rules: dict[int, str]
+    run: PressureRun | None = None
+    before_delete: PressureDisk | None = None
+
+
+_current_pressure_dispatch: ContextVar[_PressureDispatch | None] = ContextVar(
+    "storage_pressure_dispatch", default=None
+)
+
+
+class _PressureTargetReached(Exception):
+    def __init__(self, disk: PressureDisk) -> None:
+        self.disk = disk
+
+
+class _PressureTargetIneligible(Exception):
+    """A hold or review period changed after the target was selected."""
+
+
+class _PressureDispatchAborted(Exception):
+    def __init__(self, reason: Literal["stopped_by_admin", "rule_changed"]) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+async def _prepare_pressure_target(
+    db: AsyncSession,
+    candidate_id: int,
+    policy: StoragePressurePolicy,
+    disk: PressureDisk,
+    authorizing_rules: Collection[int],
+) -> PressureTarget | None:
+    candidate = await db.get(ReclaimCandidate, candidate_id)
+    if candidate is None or candidate.delete_request_id is not None:
+        return None
+    favorites_enabled, all_users, usernames = await _load_favorites_policy(db)
+    if favorites_enabled:
+        ready, _ = await _ensure_favorites_snapshot_if_enabled(db)
+        if not ready:
+            raise PressureUnavailable("Favorite protections could not be refreshed")
+        filter_favorites = (
+            _filter_movie_candidates_by_favorites
+            if candidate.media_type is MediaType.MOVIE
+            else _filter_series_candidates_by_favorites
+        )
+        allowed, _ = await filter_favorites(
+            db, [candidate], protect_all_users=all_users, usernames=usernames
+        )
+        if not allowed:
+            return None
+    rules = {
+        rule.id: rule
+        for rule in (
+            await db.scalars(
+                select(ReclaimRule).where(
+                    ReclaimRule.id.in_(candidate.matched_rule_ids or [])
+                )
+            )
+        ).all()
+    }
+    authorizing = {
+        rule_id: rule
+        for rule_id, rule in rules.items()
+        if rule_id in authorizing_rules
+        and rule.enabled
+        and supported_pressure_rule(rule)
+    }
+    if not authorizing:
+        return None
+    if _get_arr_action(
+        candidate, rules
+    ) != "delete" or _matched_rule_ids_should_move_instead_of_delete(
+        candidate.matched_rule_ids, rules
+    ):
+        return None
+    service: Literal["radarr", "sonarr"] = (
+        "radarr" if candidate.media_type is MediaType.MOVIE else "sonarr"
+    )
+    settings_row = await db.scalar(select(GeneralSettings).limit(1))
+    return await plan_pressure_target(
+        db,
+        candidate,
+        policy,
+        disk,
+        _candidate_arr_config_ids(candidate, authorizing, service),
+        list(settings_row.path_mappings or []) if settings_row else [],
+    )
+
+
+async def _storage_pressure_order(
+    policy: StoragePressurePolicy, disk: PressureDisk, *, run: PressureRun | None = None
+) -> tuple[list[PressureTarget], int]:
+    rule_ids = set(policy.rule_ids)
+    media_type = {
+        "radarr": MediaType.MOVIE,
+        "sonarr": MediaType.SERIES,
+    }.get(policy.source.service_type)
+    eligible_ids, _, _ = await _select_auto_delete_eligible_candidate_ids(
+        pressure_rules=rule_ids, media_type=media_type
+    )
+    revalidation = await _revalidate_auto_delete_candidate_ids(
+        eligible_ids, pressure_rules=rule_ids
+    )
+    unavailable = 0
+    targets = []
+    async with async_db() as db:
+        guard = await PlaybackGuard.load(db)
+        for candidate_id in [
+            *revalidation.candidate_ids,
+            *sorted(revalidation.unavailable_ids),
+        ]:
+            if run is not None and run.stop_requested:
+                break
+            try:
+                missing_rule_data = candidate_id in revalidation.unavailable_ids
+                target = await _prepare_pressure_target(
+                    db,
+                    candidate_id,
+                    policy,
+                    disk,
+                    rule_ids
+                    if missing_rule_data
+                    else revalidation.authorizing_rules[candidate_id],
+                )
+                if target is None:
+                    continue
+                if missing_rule_data:
+                    unavailable += 1
+                    continue
+                candidate = await db.get(ReclaimCandidate, candidate_id)
+                if candidate is None:
+                    continue
+                playback_target = await candidate_playback_target(db, candidate)
+                guard.expand_local_target(playback_target, moving=False)
+                await guard.check(playback_target)
+                targets.append(target)
+            except PlaybackDeferred as exc:
+                unavailable += int(exc.detail.code == "playback_unavailable")
+            except PressureOutsideFilesystem:
+                continue
+            except Exception as exc:
+                unavailable += 1
+                LOG.debug(
+                    f"Storage pressure candidate {candidate_id} could not be verified: {exc}"
+                )
+    targets.sort(key=lambda target: (target.imported_at, target.candidate_id))
+    return targets, unavailable
+
+
+async def preview_storage_pressure(policy: StoragePressurePolicy) -> dict[str, Any]:
+    async with candidate_workflow_lock:
+        disk = await read_pressure_disk(policy.source)
+        targets, unavailable = await _storage_pressure_order(policy, disk)
+    return {
+        "free_bytes": disk.free,
+        "total_bytes": disk.total,
+        "below_start_threshold": disk.value(policy.unit) < policy.start,
+        "estimated_bytes": sum(
+            file.size for target in targets for file in target.files
+        ),
+        "unverified": unavailable,
+        "candidates": [target.preview() for target in targets],
+    }
+
+
+async def _measure_pressure_disk(
+    policy: StoragePressurePolicy, initial: PressureDisk
+) -> PressureDisk:
+    try:
+        disk = await read_pressure_disk(policy.source)
+    except Exception as exc:
+        raise PressureUnavailable(
+            "The selected filesystem could not be measured"
+        ) from exc
+    if not initial.same_filesystem(disk):
+        raise PressureUnavailable("The selected filesystem changed during cleanup")
+    return disk
+
+
+async def _run_storage_pressure(
+    policy: StoragePressurePolicy, control: PressureRun | None = None
+) -> dict[str, Any]:
+    run: dict[str, Any] = {
+        "started_at": datetime.now(UTC).isoformat(),
+        "before_free_bytes": None,
+        "after_free_bytes": None,
+        "deleted": 0,
+        "unverified": 0,
+    }
+    try:
+        initial = await read_pressure_disk(policy.source)
+    except Exception as exc:
+        LOG.warning(f"Storage pressure cleanup could not measure its filesystem: {exc}")
+        return {**run, "reason": "disk_unavailable"}
+    run.update(before_free_bytes=initial.free, after_free_bytes=initial.free)
+    if policy.unit == "gib" and policy.target > initial.total / GIB:
+        return {**run, "reason": "target_exceeds_capacity"}
+    if initial.value(policy.unit) >= policy.start:
+        return {**run, "reason": "above_start_threshold"}
+
+    if control is not None and control.stop_requested:
+        return {**run, "reason": "stopped_by_admin"}
+    targets, run["unverified"] = await _storage_pressure_order(
+        policy, initial, run=control
+    )
+    if control is not None and control.stop_requested:
+        return {**run, "reason": "stopped_by_admin"}
+    if run["unverified"]:
+        return {**run, "reason": "queue_unverified"}
+    for target in targets:
+        if control is not None and control.stop_requested:
+            return {**run, "reason": "stopped_by_admin"}
+        eligible, _, _ = await _select_auto_delete_eligible_candidate_ids(
+            pressure_rules=set(policy.rule_ids),
+            only_id=target.candidate_id,
+        )
+        if not eligible:
+            continue
+        revalidation = await _revalidate_auto_delete_candidate_ids(
+            eligible,
+            pressure_rules=set(policy.rule_ids),
+        )
+        if not revalidation.candidate_ids:
+            if revalidation.playback_unavailable or revalidation.unavailable_ids:
+                return {**run, "reason": "eligibility_unavailable"}
+            continue
+        try:
+            before = await _measure_pressure_disk(policy, initial)
+        except PressureUnavailable:
+            return {**run, "reason": "disk_unavailable", "after_free_bytes": None}
+        run["after_free_bytes"] = before.free
+        if before.value(policy.unit) >= policy.target:
+            return {**run, "reason": "target_reached"}
+        dispatch = _PressureDispatch(
+            policy,
+            initial,
+            target,
+            revalidation.authorizing_rules[target.candidate_id],
+            control,
+        )
+        token = _current_pressure_dispatch.set(dispatch)
+        try:
+            result = await delete_specific_candidates(
+                [target.candidate_id], approved_by="system:storage-pressure"
+            )
+        except _PressureTargetReached as exc:
+            return {
+                **run,
+                "reason": "target_reached",
+                "after_free_bytes": exc.disk.free,
+            }
+        except _PressureTargetIneligible:
+            continue
+        except _PressureDispatchAborted as exc:
+            try:
+                after = await _measure_pressure_disk(policy, initial)
+            except PressureUnavailable:
+                after = None
+            return {
+                **run,
+                "reason": exc.reason,
+                "after_free_bytes": after.free if after is not None else None,
+            }
+        except PressureUnavailable as exc:
+            LOG.warning(f"Storage pressure cleanup stopped: {exc}")
+            return {**run, "reason": "verification_failed", "after_free_bytes": None}
+        except Exception as exc:
+            LOG.warning(
+                f"Storage pressure deletion outcome could not be verified: {exc}"
+            )
+            return {**run, "reason": "deletion_unverified", "after_free_bytes": None}
+        finally:
+            _current_pressure_dispatch.reset(token)
+        if target.candidate_id in result.deferrals:
+            detail = result.deferrals[target.candidate_id]
+            if (
+                detail.get("completed_steps")
+                or detail.get("code") == "playback_unavailable"
+            ):
+                return {**run, "reason": "deletion_deferred", "after_free_bytes": None}
+            continue
+        if result.succeeded != 1 or result.failed:
+            return {**run, "reason": "deletion_unverified", "after_free_bytes": None}
+        run["deleted"] += 1
+        before = dispatch.before_delete or before
+
+        # Give delayed frees a bounded chance to show up before doing more work.
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(1)
+            try:
+                after = await _measure_pressure_disk(policy, initial)
+            except PressureUnavailable:
+                return {**run, "reason": "disk_unavailable", "after_free_bytes": None}
+            run["after_free_bytes"] = after.free
+            if after.value(policy.unit) >= policy.target:
+                return {**run, "reason": "target_reached"}
+            if control is not None and control.stop_requested:
+                return {**run, "reason": "stopped_by_admin"}
+            if after.free > before.free:
+                break
+        else:
+            return {**run, "reason": "no_space_reclaimed"}
+    if control is not None and control.stop_requested:
+        return {**run, "reason": "stopped_by_admin"}
+    try:
+        after = await _measure_pressure_disk(policy, initial)
+    except PressureUnavailable:
+        return {**run, "reason": "disk_unavailable", "after_free_bytes": None}
+    reason = (
+        "target_reached"
+        if after.value(policy.unit) >= policy.target
+        else "eligible_targets_exhausted"
+    )
+    return {**run, "reason": reason, "after_free_bytes": after.free}
+
+
+async def _run_storage_pressure_if_enabled() -> None:
+    async with async_db() as db:
+        settings_row = await db.scalar(select(GeneralSettings).limit(1))
+        try:
+            policy = pressure_policy(settings_row)
+        except PressureUnavailable as exc:
+            LOG.warning(f"Storage pressure cleanup skipped: {exc}")
+            return
+    if policy is None or not policy.enabled:
+        return
+    with track_pressure_run() as run:
+        try:
+            result = await _run_storage_pressure(policy, run)
+        except Exception as exc:
+            LOG.error(f"Storage pressure cleanup failed: {exc}", exc_info=True)
+            result = {
+                "started_at": datetime.now(UTC).isoformat(),
+                "reason": "cleanup_failed",
+            }
+        async with async_db() as db:
+            settings_row = await db.scalar(select(GeneralSettings).limit(1))
+            if settings_row:
+                settings_row.storage_pressure_last_run = result
+                await db.commit()
+    LOG.info(f"Storage pressure cleanup completed: {result}")
+    if result.get("deleted"):
+        await reconcile_candidate_arr_tags("storage pressure cleanup")
+
+
 async def delete_cleanup_candidates() -> dict[str, int]:
     """Serialize automatic deletion with other candidate workflows."""
-    async with candidate_workflow_lock:
+    async with batch_cleanup_removal_notifications(), candidate_workflow_lock:
         recorder = AutoDeleteRecorder()
         token = current_auto_delete.set(recorder)
         try:
@@ -8587,90 +9049,104 @@ async def delete_cleanup_candidates() -> dict[str, int]:
 
 
 async def _delete_cleanup_candidates_unlocked() -> dict[str, int]:
-    """Automatically delete eligible cleanup candidates when globally enabled."""
+    """Run ordinary retention before measuring pressure on the selected disk."""
     LOG.info("Starting automatic cleanup candidate deletion")
 
     async with track_task_execution(Task.DELETE_CLEANUP_CANDIDATES):
-        (
-            eligible_ids,
-            skipped_count,
-            waiting_count,
-        ) = await _select_auto_delete_eligible_candidate_ids()
-        if not eligible_ids:
-            LOG.info(
-                "Automatic cleanup deletion found no eligible candidates "
-                f"(waiting={waiting_count}, skipped={skipped_count})"
-            )
-            return {
-                "eligible": 0,
-                "waiting": waiting_count,
-                "skipped": skipped_count,
-                "revalidated_out": 0,
-                "playback_unavailable": 0,
-                "deleted": 0,
-                "failed": 0,
-                "deferred": 0,
-            }
+        summary = await _delete_ordinary_cleanup_candidates()
+        await _run_storage_pressure_if_enabled()
+        return summary
 
-        revalidation = await _revalidate_auto_delete_candidate_ids(eligible_ids)
-        eligible_ids = revalidation.candidate_ids
-        skipped_count += revalidation.revalidated_out
-        if revalidation.revalidated_out:
-            LOG.info(
-                "Auto-delete revalidation skipped "
-                f"{revalidation.revalidated_out} candidate(s) that no longer "
-                "matched an active automatic-deletion rule"
-            )
-        if revalidation.playback_unavailable:
-            LOG.warning(
-                "Auto-delete revalidation found unavailable playback data for "
-                f"{revalidation.playback_unavailable} target(s); affected "
-                "playback rules did not authorize deletion"
-            )
-        if not eligible_ids:
-            return {
-                "eligible": 0,
-                "waiting": waiting_count,
-                "skipped": skipped_count,
-                "revalidated_out": revalidation.revalidated_out,
-                "playback_unavailable": revalidation.playback_unavailable,
-                "deleted": 0,
-                "failed": 0,
-                "deferred": 0,
-            }
 
-        operation_result = await delete_specific_candidates(
-            eligible_ids,
-            approved_by="system:auto-delete",
+async def _delete_ordinary_cleanup_candidates() -> dict[str, int]:
+    (
+        eligible_ids,
+        skipped_count,
+        waiting_count,
+    ) = await _select_auto_delete_eligible_candidate_ids()
+    if not eligible_ids:
+        LOG.info(
+            "Automatic cleanup deletion found no eligible candidates "
+            f"(waiting={waiting_count}, skipped={skipped_count})"
         )
-        deleted_count, failed_count = operation_result
-        deferred_count = getattr(operation_result, "deferred", 0)
-        # unmonitor-only and move actions leave the item in the arr, so drop the
-        # managed tag now that it is no longer a candidate
-        if deleted_count:
-            await reconcile_candidate_arr_tags("automatic candidate deletion")
-        summary = {
-            "eligible": len(eligible_ids),
+        return {
+            "eligible": 0,
+            "waiting": waiting_count,
+            "skipped": skipped_count,
+            "revalidated_out": 0,
+            "playback_unavailable": 0,
+            "deleted": 0,
+            "failed": 0,
+            "deferred": 0,
+        }
+
+    revalidation = await _revalidate_auto_delete_candidate_ids(eligible_ids)
+    eligible_ids = revalidation.candidate_ids
+    skipped_count += revalidation.revalidated_out
+    if revalidation.revalidated_out:
+        LOG.info(
+            "Auto-delete revalidation skipped "
+            f"{revalidation.revalidated_out} candidate(s) that no longer "
+            "matched an active automatic-deletion rule"
+        )
+    if revalidation.playback_unavailable:
+        LOG.warning(
+            "Auto-delete revalidation found unavailable playback data for "
+            f"{revalidation.playback_unavailable} target(s); affected "
+            "playback rules did not authorize deletion"
+        )
+    if not eligible_ids:
+        return {
+            "eligible": 0,
             "waiting": waiting_count,
             "skipped": skipped_count,
             "revalidated_out": revalidation.revalidated_out,
             "playback_unavailable": revalidation.playback_unavailable,
-            "deleted": deleted_count,
-            "failed": failed_count,
-            "deferred": deferred_count,
+            "deleted": 0,
+            "failed": 0,
+            "deferred": 0,
         }
-        LOG.info(
-            "Automatic cleanup deletion completed: "
-            f"eligible={summary['eligible']}, "
-            f"waiting={summary['waiting']}, "
-            f"skipped={summary['skipped']}, "
-            f"revalidated_out={summary['revalidated_out']}, "
-            f"playback_unavailable={summary['playback_unavailable']}, "
-            f"deleted={summary['deleted']}, "
-            f"failed={summary['failed']}, "
-            f"deferred={summary['deferred']}"
+
+    async with async_db() as db:
+        exclusions = pressure_rule_ids(
+            await db.scalar(select(GeneralSettings).limit(1))
         )
-        return summary
+    token = _ordinary_auto_delete_exclusions.set(frozenset(exclusions))
+    try:
+        operation_result = await delete_specific_candidates(
+            eligible_ids,
+            approved_by="system:auto-delete",
+        )
+    finally:
+        _ordinary_auto_delete_exclusions.reset(token)
+    deleted_count, failed_count = operation_result
+    deferred_count = getattr(operation_result, "deferred", 0)
+    # unmonitor-only and move actions leave the item in the arr, so drop the
+    # managed tag now that it is no longer a candidate
+    if deleted_count:
+        await reconcile_candidate_arr_tags("automatic candidate deletion")
+    summary = {
+        "eligible": len(eligible_ids),
+        "waiting": waiting_count,
+        "skipped": skipped_count,
+        "revalidated_out": revalidation.revalidated_out,
+        "playback_unavailable": revalidation.playback_unavailable,
+        "deleted": deleted_count,
+        "failed": failed_count,
+        "deferred": deferred_count,
+    }
+    LOG.info(
+        "Automatic cleanup deletion completed: "
+        f"eligible={summary['eligible']}, "
+        f"waiting={summary['waiting']}, "
+        f"skipped={summary['skipped']}, "
+        f"revalidated_out={summary['revalidated_out']}, "
+        f"playback_unavailable={summary['playback_unavailable']}, "
+        f"deleted={summary['deleted']}, "
+        f"failed={summary['failed']}, "
+        f"deferred={summary['deferred']}"
+    )
+    return summary
 
 
 async def _mark_candidate_delete_failure(
@@ -9490,6 +9966,7 @@ async def _dispatch_reclaim_event(
     episode_id: int | None = None,
     episode_number: int | None = None,
     local_path: str | None = None,
+    reclaimed_bytes: int | None = None,
 ) -> None:
     record_outcome(
         candidate_id,
@@ -9499,30 +9976,30 @@ async def _dispatch_reclaim_event(
         destination=destination_path,
         action="move" if action == "moved" else "delete",
     )
+    event = CandidateFileEvent(
+        action=action,
+        media_type=media_type,
+        title=title,
+        tmdb_id=tmdb_id,
+        candidate_id=candidate_id,
+        path=path,
+        local_path=local_path,
+        destination_path=destination_path,
+        service_type=service_type,
+        service_config_id=service_config_id,
+        movie_version_id=movie_version_id,
+        season_id=season_id,
+        season_number=season_number,
+        episode_id=episode_id,
+        episode_number=episode_number,
+    )
+    record_cleanup_file_removal(event, reclaimed_bytes=reclaimed_bytes)
     try:
-        await dispatch_candidate_file_event(
-            CandidateFileEvent(
-                action=action,
-                media_type=media_type,
-                title=title,
-                tmdb_id=tmdb_id,
-                candidate_id=candidate_id,
-                path=path,
-                local_path=local_path
-                if local_path is not None
-                else await _resolve_event_local_path(
-                    path, service_type=service_type, service_config_id=service_config_id
-                ),
-                destination_path=destination_path,
-                service_type=service_type,
-                service_config_id=service_config_id,
-                movie_version_id=movie_version_id,
-                season_id=season_id,
-                season_number=season_number,
-                episode_id=episode_id,
-                episode_number=episode_number,
+        if event.local_path is None:
+            event.local_path = await _resolve_event_local_path(
+                path, service_type=service_type, service_config_id=service_config_id
             )
-        )
+        await dispatch_candidate_file_event(event)
     except Exception as e:
         LOG.warning(f"Post-action webhook dispatch failed: {e}")
 
@@ -9812,6 +10289,7 @@ async def _delete_movie_version_candidates(
                 local_path=_path_text(local_path),
                 service_type=main_service_type,
                 movie_version_id=version.id,
+                reclaimed_bytes=version.size or None,
             )
         except PlaybackDeferred:
             raise
@@ -9838,18 +10316,12 @@ async def _delete_movie_version_files_via_radarr(
     *,
     approved_by: str,
     radarr_clients: dict[int, RadarrClient],
+    remove_empty_arr_entry: bool = False,
+    add_import_exclusion: bool = False,
+    before_delete: Callable[[], Awaitable[None]] | None = None,
+    verify_removed: Callable[[], Awaitable[None]] | None = None,
 ) -> int:
-    """Delete individual files from a Radarr entry, leaving the entry in place.
-
-    This is the route for a candidate that selects only some of the files under
-    one Radarr movie. A whole-movie delete would take the rest with it, so
-    before this existed the only option was the media server - and with media
-    server fallback switched off the candidate simply failed forever. The Radarr
-    entry is deliberately kept and no import exclusion is added, because the
-    movie still has files.
-
-    Returns 1 when the files were removed, 0 otherwise.
-    """
+    """Delete selected Radarr files and optionally remove a verified empty entry."""
     async with async_db() as db:
         movie = (
             await db.execute(select(Movie).where(Movie.id == movie_id))
@@ -9889,14 +10361,16 @@ async def _delete_movie_version_files_via_radarr(
             )
             return 0
         try:
-            await client.delete_movie_files(file_ids)
+            if before_delete is None:
+                await client.delete_movie_files(file_ids)
+            else:
+                await client.delete_movie_files(file_ids, before_delete=before_delete)
             LOG.info(
                 f"Deleted {len(file_ids)} file(s) for '{title}' via Radarr "
                 f"(config_id={config_id}, arr_id={arr_movie_id}, "
-                f"file_ids={file_ids}) - Radarr entry kept, other versions "
-                "left in place"
+                f"file_ids={file_ids})"
             )
-        except PlaybackDeferred:
+        except (PlaybackDeferred, _PressureDispatchAborted):
             raise
         except Exception as e:
             detail = describe_exception(e)
@@ -9910,6 +10384,9 @@ async def _delete_movie_version_files_via_radarr(
                 exc_info=True,
             )
             return 0
+
+    if verify_removed is not None:
+        await verify_removed()
 
     # size comes off once per physical file, not once per row naming it
     counted_paths: set[str] = set()
@@ -9958,6 +10435,28 @@ async def _delete_movie_version_files_via_radarr(
     )
     rescan_by_config: dict[int, set[int]] = {}
     for config_id, arr_movie_id in file_ids_by_ref:
+        if remove_empty_arr_entry:
+            client = radarr_clients[config_id]
+            try:
+                if not await client.get_movie_files(arr_movie_id):
+                    await client.delete_movies(
+                        [arr_movie_id],
+                        delete_files=False,
+                        add_import_exclusion=add_import_exclusion,
+                    )
+                    LOG.info(
+                        f"Removed empty Radarr entry for '{title}' "
+                        f"(config_id={config_id}, arr_id={arr_movie_id})"
+                    )
+                    continue
+            except Exception as exc:
+                # The files are already removed and recorded. A failed check or
+                # entry removal must not turn that into a failed file deletion.
+                LOG.warning(
+                    f"Could not check or remove empty Radarr entry for '{title}' "
+                    f"(config_id={config_id}, arr_id={arr_movie_id}): "
+                    f"{describe_exception(exc)}"
+                )
         rescan_by_config.setdefault(config_id, set()).add(arr_movie_id)
     await _best_effort_radarr_rescan(
         rescan_by_config,
@@ -9965,7 +10464,7 @@ async def _delete_movie_version_files_via_radarr(
     )
 
     primary_candidate_id = candidate_ids[0] if candidate_ids else None
-    for version_id, version_path, _size, _attrs in version_details:
+    for version_id, version_path, version_size, _attrs in version_details:
         await _dispatch_reclaim_event(
             action="deleted",
             media_type=MediaType.MOVIE,
@@ -9975,6 +10474,7 @@ async def _delete_movie_version_files_via_radarr(
             path=version_path,
             service_type=Service.RADARR,
             movie_version_id=version_id,
+            reclaimed_bytes=version_size or None,
         )
     return 1
 
@@ -10317,6 +10817,8 @@ async def _delete_movie_candidates(
         movie_id: int,
         selected_version_ids: set[int],
         matched_refs: set[tuple[int, int]],
+        *,
+        require_unique_matches: bool = False,
     ) -> tuple[dict[tuple[int, int], list[int]], set[int]] | None:
         """Line the selected versions up against Radarr's own movie-file records.
 
@@ -10330,6 +10832,9 @@ async def _delete_movie_candidates(
         asked for. A Radarr file that no version describes is left alone rather
         than treated as an error: Radarr simply knows about something the media
         server has not indexed.
+
+        With `require_unique_matches`, each selected physical file must map to
+        exactly one Radarr file record.
         """
         version_info = version_info_by_movie.get(movie_id, {})
         if not version_info:
@@ -10361,11 +10866,21 @@ async def _delete_movie_candidates(
                 return None
 
             ref_file_ids: list[int] = []
+            seen_file_ids: set[int] = set()
             for entry in arr_files:
-                entry_id = _coerce_int(entry.get("id"))
+                raw_id = entry.get("id")
+                entry_id = _coerce_int(raw_id)
                 entry_path = entry.get("path")
                 if entry_id is None or not isinstance(entry_path, str):
                     return None
+                if require_unique_matches and (
+                    type(raw_id) is not int
+                    or entry_id <= 0
+                    or not entry_path.strip()
+                    or entry_id in seen_file_ids
+                ):
+                    return None
+                seen_file_ids.add(entry_id)
                 owners = {
                     version_id
                     for version_id, (version_path, version_service) in (
@@ -10389,8 +10904,12 @@ async def _delete_movie_candidates(
                 if not owners:
                     continue
                 if owners <= covered:
+                    if require_unique_matches and accounted_versions & owners:
+                        return None
                     ref_file_ids.append(entry_id)
                     accounted_versions |= owners
+                elif require_unique_matches and owners & covered:
+                    return None
             if ref_file_ids:
                 file_ids_by_ref[(config_id, arr_movie_id)] = sorted(set(ref_file_ids))
 
@@ -10465,6 +10984,9 @@ async def _delete_movie_candidates(
     file_cand_ids_by_movie: dict[int, list[int]] = {}
     # movies already checked for a per-file route, so Radarr is asked once
     file_route_checked: set[int] = set()
+    remove_if_empty_candidates: dict[
+        int, dict[tuple[int, int], list[ReclaimCandidate]]
+    ] = {}
 
     if radarr_clients:
         for cand in version_candidates:
@@ -10494,7 +11016,23 @@ async def _delete_movie_candidates(
                 eligible_refs,
                 allowed_config_ids,
             )
-            cand_action = movie_arr_action.get(cand.movie_id or 0, "delete")
+            cand_action = movie_arr_action.get(cand.movie_id, "delete")
+            if (
+                matched
+                and cand_action == "remove_if_empty"
+                and None not in candidate_version_ids_by_movie[cand.movie_id]
+            ):
+                if len(matched) == 1:
+                    ref = next(iter(matched))
+                    remove_if_empty_candidates.setdefault(cand.movie_id, {}).setdefault(
+                        ref, []
+                    ).append(cand)
+                else:
+                    await _mark_candidate_delete_failure(
+                        cand.id,
+                        "Multiple Radarr entries match the selected movie version",
+                    )
+                continue
             if matched and cand_action in UNMONITOR_LIKE_ARR_ACTIONS:
                 # version-level unmonitor: Radarr un-monitors the whole movie;
                 # file deletion (if any - "unmonitor_only" skips it) is scoped
@@ -10577,6 +11115,54 @@ async def _delete_movie_candidates(
         unmatched_version_candidates = list(version_candidates)
         for candidate in candidates:
             record_unmatched_radarr_candidate(candidate)
+
+    for movie_id, candidates_by_ref in remove_if_empty_candidates.items():
+        plans: list[tuple[list[int], dict[tuple[int, int], list[int]], set[int]]] = []
+        planned_versions: set[int] = set()
+        for ref, scoped_candidates in candidates_by_ref.items():
+            candidate_ids = [candidate.id for candidate in scoped_candidates]
+            selected = {
+                candidate.movie_version_id
+                for candidate in scoped_candidates
+                if candidate.movie_version_id is not None
+            }
+            resolved = await _resolve_radarr_file_ids(
+                movie_id, selected, {ref}, require_unique_matches=True
+            )
+            if resolved is None:
+                config_id, arr_movie_id = ref
+                await _mark_candidate_delete_failures(
+                    candidate_ids,
+                    "Could not verify the selected movie file(s) in Radarr "
+                    f"(config_id={config_id}, arr_id={arr_movie_id})",
+                )
+                continue
+            file_ids_by_ref, file_version_ids = resolved
+            if planned_versions & file_version_ids:
+                await _mark_candidate_delete_failures(
+                    (
+                        candidate.id
+                        for group in candidates_by_ref.values()
+                        for candidate in group
+                    ),
+                    "Multiple Radarr entries match the same selected movie file",
+                )
+                break
+            planned_versions.update(file_version_ids)
+            plans.append((candidate_ids, file_ids_by_ref, file_version_ids))
+        else:
+            for candidate_ids, file_ids_by_ref, file_version_ids in plans:
+                if await _delete_movie_version_files_via_radarr(
+                    movie_id,
+                    candidate_ids,
+                    file_version_ids,
+                    file_ids_by_ref,
+                    approved_by=approved_by,
+                    radarr_clients=radarr_clients,
+                    remove_empty_arr_entry=True,
+                    add_import_exclusion=add_arr_import_exclusions_on_delete,
+                ):
+                    deleted_count += len(candidate_ids)
 
     # Partial version selections Radarr can satisfy file by file, without
     # touching the movie entry or needing the media server.
@@ -10802,6 +11388,9 @@ async def _delete_movie_candidates(
                                         "movie_version_id": version.id
                                         if version
                                         else None,
+                                        "reclaimed_bytes": (version.size or None)
+                                        if version
+                                        else history_size or None,
                                     }
                                 )
 
@@ -11186,6 +11775,14 @@ async def _delete_movie_candidates(
                                         "movie_version_id": version.id
                                         if version
                                         else None,
+                                        "reclaimed_bytes": (
+                                            version.size
+                                            if version
+                                            else movie.size
+                                            if is_whole_movie
+                                            else None
+                                        )
+                                        or None,
                                     }
                                 )
 
@@ -11301,9 +11898,12 @@ async def _delete_movie_candidates(
 async def _delete_series_candidates(
     restrict_to_ids: frozenset[int] | None = None,
     approved_by: str = "system",
+    *,
+    pressure_dispatch: _PressureDispatch | None = None,
 ) -> int:
     """Delete series candidates. Returns count of deleted series."""
     deleted_count = 0
+    pressure_target = pressure_dispatch.target if pressure_dispatch else None
 
     # load fallback toggle + move settings from settings
     async with async_db() as db:
@@ -11446,8 +12046,10 @@ async def _delete_series_candidates(
             series_info = series_data.get(candidate.series_id)
             if not series_info:
                 continue
-            allowed_config_ids = _candidate_arr_config_ids(
-                candidate, series_rules_by_id, "sonarr"
+            allowed_config_ids = (
+                {pressure_target.config_id}
+                if pressure_target is not None
+                else _candidate_arr_config_ids(candidate, series_rules_by_id, "sonarr")
             )
             for config_id, arr_series_id, _ in series_info["refs"]:
                 if config_id in sonarr_clients and (
@@ -11456,6 +12058,17 @@ async def _delete_series_candidates(
                     series_arr_routing.setdefault(candidate.series_id, set()).add(
                         (config_id, arr_series_id)
                     )
+
+    if pressure_target is not None and (
+        series_arr_routing
+        != {
+            pressure_target.media_id: {
+                (pressure_target.config_id, pressure_target.arr_id)
+            }
+        }
+        or series_arr_action.get(pressure_target.media_id) != "delete"
+    ):
+        raise PressureUnavailable("The Sonarr route or action changed before deletion")
 
     series_to_delete_by_config: dict[int, list[dict[str, Any]]] = {}
     series_to_unmonitor_by_config: dict[int, list[dict[str, Any]]] = {}
@@ -11482,6 +12095,7 @@ async def _delete_series_candidates(
             )
 
     series_to_delete: list[dict[str, Any]] = []
+    confirmed_series_routes: dict[int, set[tuple[int, int]]] = {}
     sonarr_refresh_after_delete: dict[int, set[int]] = {}
     for config_id, batch in series_to_delete_by_config.items():
         client = sonarr_clients.get(config_id)
@@ -11492,12 +12106,43 @@ async def _delete_series_candidates(
             # one failure must not mark the rest of the batch, nor hide which
             # series failed, nor drop series Sonarr already removed
             try:
-                await client.delete_series(
-                    series_info["sonarr_id"],
-                    delete_files=True,
-                    add_import_exclusion=add_arr_import_exclusions_on_delete,
-                )
-            except PlaybackDeferred:
+                if pressure_target is None:
+                    await client.delete_series(
+                        series_info["sonarr_id"],
+                        delete_files=True,
+                        add_import_exclusion=add_arr_import_exclusions_on_delete,
+                    )
+                else:
+                    if (
+                        pressure_target.client is not client
+                        or pressure_target.config_id != config_id
+                        or pressure_target.arr_id != series_info["sonarr_id"]
+                        or pressure_target.candidate_id != series_info["candidate_id"]
+                    ):
+                        raise PressureUnavailable(
+                            "The Sonarr route changed before deletion"
+                        )
+                    assert pressure_dispatch is not None
+                    for index, file in enumerate(pressure_target.files):
+                        await client.delete_episode_file(
+                            file.id,
+                            before_delete=partial(
+                                _verify_pressure_dispatch,
+                                pressure_dispatch,
+                                allow_stop=index == 0,
+                            ),
+                        )
+                    await pressure_target.verify_removed()
+                    if await pressure_target.arr_files():
+                        raise PressureUnavailable(
+                            "New files appeared under the Sonarr entry"
+                        )
+                    await client.delete_series(
+                        pressure_target.arr_id,
+                        delete_files=False,
+                        add_import_exclusion=add_arr_import_exclusions_on_delete,
+                    )
+            except (PlaybackDeferred, _PressureDispatchAborted):
                 raise
             except Exception as e:
                 detail = describe_exception(e)
@@ -11514,6 +12159,9 @@ async def _delete_series_candidates(
                 )
                 continue
             series_to_delete.append(series_info)
+            confirmed_series_routes.setdefault(series_info["series_id"], set()).add(
+                (config_id, series_info["sonarr_id"])
+            )
             sonarr_refresh_after_delete.setdefault(config_id, set()).add(
                 int(series_info["sonarr_id"])
             )
@@ -11541,6 +12189,16 @@ async def _delete_series_candidates(
                     if series:
                         series.removed_at = datetime.now(UTC)
                         series.added_at = None
+                        reclaimed_bytes = None
+                        if pressure_target is not None:
+                            reclaimed_bytes = sum(
+                                file.size for file in pressure_target.files
+                            )
+                        elif all(
+                            (config_id, arr_id) in confirmed_series_routes[series_id]
+                            for config_id, arr_id, _ in series_data[series_id]["refs"]
+                        ):
+                            reclaimed_bytes = series.size or None
                         event_refs = [r for r in series.service_refs if r.path] or [
                             None
                         ]
@@ -11554,6 +12212,7 @@ async def _delete_series_candidates(
                                     "service_type": ref.service
                                     if ref
                                     else Service.SONARR,
+                                    "reclaimed_bytes": reclaimed_bytes,
                                 }
                             )
 
@@ -11614,6 +12273,9 @@ async def _delete_series_candidates(
             sonarr_refresh_after_delete,
             context="series delete cleanup",
         )
+
+    if pressure_target is not None:
+        return deleted_count
 
     # process unmonitor batches: mark unmonitored in Sonarr, then delete files + media server
     series_to_unmonitor: list[dict[str, Any]] = []
@@ -11777,6 +12439,7 @@ async def _delete_series_candidates(
                                         "candidate_id": series_info["candidate_id"],
                                         "path": ref.path,
                                         "service_type": ref.service,
+                                        "reclaimed_bytes": series.size or None,
                                     }
                                 )
 
@@ -12541,6 +13204,7 @@ async def _delete_season_candidates(
             service_type=event_service_type,
             season_id=season.id,
             season_number=season_number,
+            reclaimed_bytes=None if season_kept_by_other_copy else season.size or None,
         )
         if sonarr_ref_config_id is not None and sonarr_ref_id is not None:
             sonarr_refresh_after_season_ops.setdefault(sonarr_ref_config_id, set()).add(
@@ -13147,6 +13811,20 @@ async def _delete_episode_candidates(
             await db.commit()
 
         deleted_count += 1
+        if cand_arr_action != "unmonitor_only":
+            record_cleanup_file_removal(
+                CandidateFileEvent(
+                    action="deleted",
+                    media_type=MediaType.SERIES,
+                    title=series_obj.title,
+                    tmdb_id=series_obj.tmdb_id,
+                    candidate_id=candidate.id,
+                    path=episode.path,
+                    season_number=season.season_number,
+                    episode_number=episode.episode_number,
+                ),
+                reclaimed_bytes=deleted_episode_size or None,
+            )
         if sonarr_ref_config_id is not None and sonarr_ref_id is not None:
             sonarr_refresh_after_episode_ops.setdefault(
                 sonarr_ref_config_id, set()
@@ -13306,6 +13984,7 @@ async def _delete_movies_via_media_server(
                     path=ver.path,
                     service_type=main_service_type,
                     movie_version_id=ver.id,
+                    reclaimed_bytes=ver.size or None,
                 )
 
         except PlaybackDeferred:
@@ -13457,6 +14136,7 @@ async def _delete_series_via_media_server(
                 candidate_id=candidate.id,
                 path=ref.path,
                 service_type=main_service_type,
+                reclaimed_bytes=series_obj.size or None,
             )
 
         except PlaybackDeferred:
@@ -13534,6 +14214,80 @@ async def _delete_candidates_prepared(
         await _reconcile_leaving_soon_after_candidate_actions()
 
 
+async def _verify_pressure_dispatch(
+    dispatch: _PressureDispatch, *, allow_stop: bool = True
+) -> None:
+    if allow_stop and dispatch.run is not None and dispatch.run.stop_requested:
+        raise _PressureDispatchAborted("stopped_by_admin")
+    async with async_db() as db:
+        rules = (
+            await db.scalars(
+                select(ReclaimRule).where(
+                    ReclaimRule.id.in_(dispatch.authorizing_rules)
+                )
+            )
+        ).all()
+        current = {rule.id: pressure_rule_revision(rule) for rule in rules}
+    if current != dispatch.authorizing_rules:
+        raise _PressureDispatchAborted("rule_changed")
+    if allow_stop and dispatch.run is not None and dispatch.run.stop_requested:
+        raise _PressureDispatchAborted("stopped_by_admin")
+
+
+async def _delete_verified_pressure_target(
+    dispatch: _PressureDispatch, candidate_ids: list[int], approved_by: str
+) -> tuple[int, int]:
+    target = dispatch.target
+    if candidate_ids != [target.candidate_id]:
+        raise PressureUnavailable("Pressure cleanup requires exactly one candidate")
+    policy = dispatch.policy
+    disk = await _measure_pressure_disk(policy, dispatch.initial_disk)
+    async with async_db() as db:
+        fresh = await _prepare_pressure_target(
+            db, target.candidate_id, policy, disk, dispatch.authorizing_rules
+        )
+        settings_row = await db.scalar(select(GeneralSettings).limit(1))
+        add_import_exclusion = (
+            settings_row.add_arr_import_exclusions_on_delete if settings_row else True
+        )
+    if fresh != target:
+        await _verify_pressure_dispatch(dispatch)
+        raise PressureUnavailable(
+            "The selected target or its files changed before deletion"
+        )
+    eligible, _, _ = await _select_auto_delete_eligible_candidate_ids(
+        pressure_rules=set(dispatch.authorizing_rules), only_id=target.candidate_id
+    )
+    if not eligible:
+        raise _PressureTargetIneligible
+    disk = await _measure_pressure_disk(policy, disk)
+    if disk.value(policy.unit) >= policy.target:
+        raise _PressureTargetReached(disk)
+    dispatch.before_delete = disk
+    await _reset_candidate_delete_errors(candidate_ids)
+    if target.movie_version_id is not None:
+        assert isinstance(target.client, RadarrClient)
+        deleted = await _delete_movie_version_files_via_radarr(
+            target.media_id,
+            candidate_ids,
+            {target.movie_version_id},
+            {(target.config_id, target.arr_id): [target.files[0].id]},
+            approved_by=approved_by,
+            radarr_clients={target.config_id: target.client},
+            remove_empty_arr_entry=True,
+            add_import_exclusion=add_import_exclusion,
+            before_delete=partial(_verify_pressure_dispatch, dispatch),
+            verify_removed=target.verify_removed,
+        )
+    else:
+        deleted = await _delete_series_candidates(
+            frozenset(candidate_ids),
+            approved_by=approved_by,
+            pressure_dispatch=dispatch,
+        )
+    return deleted, 1 - deleted
+
+
 async def _delete_specific_candidates_impl(
     candidate_ids: list[int], approved_by: str = "system"
 ) -> tuple[int, int]:
@@ -13546,6 +14300,11 @@ async def _delete_specific_candidates_impl(
     """
     if not candidate_ids:
         return 0, 0
+
+    if (pressure := _current_pressure_dispatch.get()) is not None:
+        return await _delete_verified_pressure_target(
+            pressure, candidate_ids, approved_by
+        )
 
     restrict = frozenset(candidate_ids)
 
@@ -15327,12 +16086,13 @@ async def delete_specific_candidates(
     *,
     playback_guard: PlaybackGuard | None = None,
 ) -> CandidateOperationResult:
-    return await _run_playback_guarded_candidates(
-        candidate_ids,
-        approved_by=approved_by,
-        moving=False,
-        playback_guard=playback_guard,
-    )
+    async with batch_cleanup_removal_notifications():
+        return await _run_playback_guarded_candidates(
+            candidate_ids,
+            approved_by=approved_by,
+            moving=False,
+            playback_guard=playback_guard,
+        )
 
 
 async def move_specific_candidates(

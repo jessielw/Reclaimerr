@@ -23,6 +23,7 @@ from backend.database.models import (
 )
 from backend.enums import MediaType, SeerrRequestStatus, Service
 from backend.models.live_playback import PlaybackDeferral, PlaybackDeferred
+from backend.services import notifications
 from backend.services.seerr import SeerrClient
 from backend.tasks import cleanup
 
@@ -936,12 +937,28 @@ def test_partial_version_candidate_deletes_only_its_file_via_radarr(
             )
             _patch_services(monkeypatch, radarr, config_id)
 
-            deleted = await cleanup._delete_movie_candidates(
-                restrict_to_ids=frozenset(candidate_ids),
-                approved_by="tester",
-            )
+            notify = AsyncMock()
+            monkeypatch.setattr(notifications, "notify_all_users", notify)
+            async with notifications.batch_cleanup_removal_notifications():
+                deleted = await cleanup._delete_movie_candidates(
+                    restrict_to_ids=frozenset(candidate_ids),
+                    approved_by="tester",
+                )
 
             assert deleted == 1
+            notify.assert_awaited_once()
+            context = notify.await_args.kwargs["context"]
+            assert context["total_reclaimed_bytes"] == 100
+            assert context["removals"] == [
+                {
+                    "title": "Movie1",
+                    "media_type": "movie",
+                    "tmdb_id": 101,
+                    "scope": None,
+                    "file_name": "Movie1-1080p.mkv",
+                    "reclaimed_bytes": 100,
+                }
+            ]
             # the movie entry itself is untouched
             assert radarr.deleted == []
             assert radarr.deleted_file_ids == [[901]]

@@ -102,6 +102,7 @@ for pkg in (
     "backend",   # our app - entry point is a string in uvicorn.Config
     "desktop",   # tray / server helpers
     "uvicorn",   # ships non-.py data files
+    "apprise",   # scans for plugin source files at runtime
 ):
     d, b, h = collect_all(pkg)
     datas    += d

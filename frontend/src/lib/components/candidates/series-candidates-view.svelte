@@ -146,6 +146,7 @@
           scheduled_deletion_at: groupAutoDelete.scheduled_deletion_at ?? null,
           auto_delete_eligible_at: groupAutoDelete.auto_delete_eligible_at,
           auto_delete_is_eligible: groupAutoDelete.auto_delete_is_eligible,
+          auto_delete_state: groupAutoDelete.auto_delete_state,
           delete_attempts: groupWorstFailure?.delete_attempts ?? 0,
           last_delete_attempt_at:
             groupWorstFailure?.last_delete_attempt_at ?? null,

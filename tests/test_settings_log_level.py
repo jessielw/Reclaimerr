@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 
@@ -100,6 +101,26 @@ def test_proxy_trusted_hosts_list_parses_env(monkeypatch, tmp_path: Path) -> Non
         "10.10.10.0/24",
         "*",
     ]
+
+
+def test_storage_pressure_roots_parse_from_environment(
+    monkeypatch, tmp_path: Path
+) -> None:
+    root = tmp_path / "movies, archive"
+    monkeypatch.setenv("STORAGE_PRESSURE_LOCAL_ROOTS", json.dumps([str(root)]))
+
+    assert _build_settings(tmp_path).storage_pressure_local_roots == (root,)
+
+
+def test_storage_pressure_roots_reject_relative_paths(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("STORAGE_PRESSURE_LOCAL_ROOTS", '["media"]')
+
+    with pytest.raises(
+        ValueError, match="STORAGE_PRESSURE_LOCAL_ROOTS requires absolute directories"
+    ):
+        _build_settings(tmp_path)
 
 
 def test_forward_auth_is_safely_disabled_by_default(tmp_path: Path) -> None:

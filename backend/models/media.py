@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from backend.core.auto_delete import AutoDeletePolicyState
 from backend.enums import MediaType, Service
 from backend.user_types import AudioCodecFamily, MediaServerType, VideoCodecFamily
 
@@ -780,9 +781,7 @@ class CandidateEntry(CandidateEntryBase):
     auto_delete_eligible_at: str
     auto_delete_is_eligible: bool
     auto_delete_is_active: bool
-    auto_delete_state: Literal[
-        "disabled", "scheduled", "eligible", "postponed", "canceled"
-    ]
+    auto_delete_state: AutoDeletePolicyState
     auto_delete_cancelled_at: str | None = None
     auto_delete_postponed_until: str | None = None
     auto_delete_timer_started_at: str | None = None

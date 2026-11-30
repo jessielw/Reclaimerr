@@ -41,6 +41,7 @@
     url: string;
     targetEmail: string;
     newCleanupCandidates: boolean;
+    cleanupFilesRemoved: boolean;
     requestApproved: boolean;
     requestDeclined: boolean;
     adminMessage: boolean;
@@ -103,6 +104,7 @@
 
   const notificationTypeMap: Record<NotificationType, NotificationKey> = {
     [NotificationType.NewCleanupCandidates]: "newCleanupCandidates",
+    [NotificationType.CleanupFilesRemoved]: "cleanupFilesRemoved",
     [NotificationType.RequestApproved]: "requestApproved",
     [NotificationType.RequestDeclined]: "requestDeclined",
     [NotificationType.AdminMessage]: "adminMessage",
@@ -124,6 +126,7 @@
       detail: "top_n_summary",
       max_items: 5,
     },
+    [NotificationType.CleanupFilesRemoved]: { detail: "standard" },
     [NotificationType.RequestApproved]: { detail: "standard" },
     [NotificationType.RequestDeclined]: { detail: "standard" },
     [NotificationType.AdminMessage]: { detail: "standard" },
@@ -159,6 +162,12 @@
       type: NotificationType.NewCleanupCandidates,
       label: "New Cleanup Candidates",
       description: "Notified when new media is marked for potential cleanup",
+      adminOnly: false,
+    },
+    {
+      type: NotificationType.CleanupFilesRemoved,
+      label: "Cleanup Files Removed",
+      description: "Get a summary after Reclaimerr removes media files",
       adminOnly: false,
     },
     {
@@ -249,6 +258,7 @@
           url: string | null;
           target_email: string | null;
           new_cleanup_candidates: boolean;
+          cleanup_files_removed: boolean;
           request_approved: boolean;
           request_declined: boolean;
           admin_message: boolean;
@@ -274,6 +284,7 @@
         url: n.url ?? "",
         targetEmail: n.target_email ?? "",
         newCleanupCandidates: n.new_cleanup_candidates,
+        cleanupFilesRemoved: n.cleanup_files_removed,
         requestApproved: n.request_approved,
         requestDeclined: n.request_declined,
         adminMessage: n.admin_message,
@@ -320,6 +331,7 @@
         url: preset?.url ?? "",
         targetEmail: "",
         newCleanupCandidates: false,
+        cleanupFilesRemoved: false,
         requestApproved: false,
         requestDeclined: false,
         adminMessage: false,
@@ -367,6 +379,7 @@
             ? notification.targetEmail.trim() || null
             : null,
         new_cleanup_candidates: notification.newCleanupCandidates,
+        cleanup_files_removed: notification.cleanupFilesRemoved,
         request_approved: notification.requestApproved,
         request_declined: notification.requestDeclined,
         admin_message: notification.adminMessage,
@@ -394,6 +407,7 @@
           url: string | null;
           target_email: string | null;
           new_cleanup_candidates: boolean;
+          cleanup_files_removed: boolean;
           request_approved: boolean;
           request_declined: boolean;
           admin_message: boolean;
@@ -421,6 +435,7 @@
         url: response.data.url ?? "",
         targetEmail: response.data.target_email ?? "",
         newCleanupCandidates: response.data.new_cleanup_candidates,
+        cleanupFilesRemoved: response.data.cleanup_files_removed,
         requestApproved: response.data.request_approved,
         requestDeclined: response.data.request_declined,
         adminMessage: response.data.admin_message,
@@ -962,11 +977,14 @@
                   <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {#each notificationTypes as notifType}
                       {#if !notifType.adminOnly || isAdmin}
+                        {@const labelId = `notification-${index}-${notifType.type}`}
                         <label
                           class="flex items-start flex-wrap gap-3 p-3 border border-border rounded-lg
                             hover:bg-muted/50 transition-colors"
                         >
                           <Switch
+                            aria-labelledby={labelId}
+                            aria-describedby={`${labelId}-description`}
                             checked={notification[
                               notificationTypeMap[notifType.type]
                             ]}
@@ -976,7 +994,10 @@
                           />
                           <div class="flex-1">
                             <div class="flex items-center gap-2">
-                              <span class="text-sm font-medium text-foreground">
+                              <span
+                                id={labelId}
+                                class="text-sm font-medium text-foreground"
+                              >
                                 {notifType.label}
                               </span>
                               {#if notifType.adminOnly}
@@ -985,7 +1006,10 @@
                                 </Badge>
                               {/if}
                             </div>
-                            <p class="text-xs text-muted-foreground mt-0.5">
+                            <p
+                              id={`${labelId}-description`}
+                              class="text-xs text-muted-foreground mt-0.5"
+                            >
                               {notifType.description}
                             </p>
                             {#if notifType.type === NotificationType.NewCleanupCandidates}

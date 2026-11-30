@@ -41,6 +41,7 @@ from backend.services.candidate_lifecycle import (
     candidate_scope,
 )
 from backend.services.notifications import (
+    batch_cleanup_removal_notifications,
     media_event_context,
     notify_admins,
     notify_user,
@@ -225,7 +226,7 @@ async def run_candidate_file_op_job(
     payload: CandidateFileOpJobPayload,
 ) -> dict[str, Any]:
     """Serialize candidate file operations with candidate reconciliation tasks."""
-    async with candidate_workflow_lock:
+    async with batch_cleanup_removal_notifications(), candidate_workflow_lock:
         if payload.scheduled_deletion_id is not None:
             from backend.jobs.scheduled_deletions import run_scheduled_deletion
 

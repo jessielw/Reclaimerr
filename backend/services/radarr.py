@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -220,27 +220,36 @@ class RadarrClient:
             if isinstance(movie, Mapping)
         ]
 
-    async def get_disk_space(self) -> list[dict[str, int | str]]:
+    async def get_disk_space(
+        self, *, strict: bool = False
+    ) -> list[dict[str, int | str]]:
         """Get disk space stats from Radarr (GET /diskspace).
 
         Returns a list of dicts with keys: path, free_space, total_space.
         These are reported by the Radarr server itself, so they work correctly
         regardless of where Reclaimerr is running (Docker, remote machine, etc.).
         """
-        _, data = await self._make_request("GET", "diskspace")
+        status, data = await self._make_request("GET", "diskspace")
+        if strict and (status != 200 or not isinstance(data, list)):
+            raise ValueError("Radarr disk space is unavailable")
         if not isinstance(data, list):
             return []
         disk_space: list[dict[str, int | str]] = []
         for entry in data:
             if not isinstance(entry, Mapping):
+                if strict:
+                    raise ValueError("Radarr returned an invalid disk record")
                 continue
             path = _as_optional_str(entry.get("path"))
             if path is None:
+                if strict:
+                    raise ValueError("Radarr returned a disk without a mount path")
                 continue
+            free = as_int(entry.get("freeSpace"))
             disk_space.append(
                 {
                     "path": path,
-                    "free_space": as_int(entry.get("freeSpace")) or 0,
+                    "free_space": free if free is not None else (-1 if strict else 0),
                     # 0 when the mount does not report a total, which some
                     # network and remote volumes do
                     "total_space": as_int(entry.get("totalSpace")) or 0,
@@ -627,12 +636,16 @@ class RadarrClient:
             params={"movieId": movie_id},
             timeout=60,
         )
-        if not isinstance(data, list):
+        if (
+            status_code != 200
+            or not isinstance(data, list)
+            or any(not isinstance(entry, Mapping) for entry in data)
+        ):
             raise ValueError(
                 f"Invalid response getting movie files for movie {movie_id} "
                 f"(status: {status_code})"
             )
-        return [dict(entry) for entry in data if isinstance(entry, Mapping)]
+        return [dict(entry) for entry in data]
 
     async def get_import_history(
         self, page_size: int = 1000
@@ -706,7 +719,12 @@ class RadarrClient:
         provider="radarr",
         reference="movie_file_ids",
     )
-    async def delete_movie_files(self, movie_file_ids: list[int]) -> None:
+    async def delete_movie_files(
+        self,
+        movie_file_ids: list[int],
+        *,
+        before_delete: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         """Delete individual movie files without touching the Radarr movie entry.
 
         This is what makes a partial version delete possible: a movie with two
@@ -716,6 +734,8 @@ class RadarrClient:
         await guard_arr_removal(self, Service.RADARR, movie_file_ids, files=True)
         if not movie_file_ids:
             return
+        if before_delete is not None:
+            await before_delete()
         status_code, _ = await self._make_request(
             "DELETE",
             "moviefile/bulk",

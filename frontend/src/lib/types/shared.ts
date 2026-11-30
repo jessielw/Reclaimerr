@@ -169,6 +169,7 @@ export interface NotificationSetting {
   name: string | null;
   url: string;
   newCleanupCandidates: boolean;
+  cleanupFilesRemoved: boolean;
   requestApproved: boolean;
   requestDeclined: boolean;
   adminMessage: boolean;
@@ -199,6 +200,7 @@ export enum NotificationChannel {
 
 export enum NotificationType {
   NewCleanupCandidates = "new_cleanup_candidates",
+  CleanupFilesRemoved = "cleanup_files_removed",
   RequestApproved = "request_approved",
   RequestDeclined = "request_declined",
   AdminMessage = "admin_message",
@@ -1411,7 +1413,13 @@ export interface ReclaimCandidateEntry {
   auto_delete_is_eligible: boolean;
   auto_delete_is_active: boolean;
   auto_delete_state:
-    "disabled" | "scheduled" | "eligible" | "postponed" | "canceled";
+    | "disabled"
+    | "scheduled"
+    | "eligible"
+    | "postponed"
+    | "canceled"
+    | "waiting_for_disk_pressure"
+    | "disk_pressure_paused";
   auto_delete_cancelled_at: string | null;
   auto_delete_postponed_until: string | null;
   auto_delete_timer_started_at: string | null;

@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.22] - 2026-11-30
+
+### Added
+
+- Enable **Cleanup Files Removed** for a destination under **Settings → Notifications** to get one summary per batch of successful deletions. It includes filenames where available and estimated space reclaimed by movie, show, season, or episode, with a batch total.
+- **Storage → Disk-pressure cleanup** can reclaim space from one filesystem until it reaches a recovery threshold. Preview the oldest-first order for movie versions and whole series, and use **Stop after current item** to end an active run. #564
+
+### Fixed
+
+- Cleanup scans no longer send a **New Cleanup Candidates** alert for a movie that's already flagged when another version matches a rule.
+- SMTP not working on Windows bundle.
+- Disk-pressure cleanup stops if it cannot verify the oldest-first order or if an authorizing rule changes before a deletion. Pressure-only candidates show the policy status alongside their review deadline. #564
+
 ## [0.6.20] - 2026-11-27
 
 ### Fixed

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
@@ -8,7 +9,7 @@ from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.core.auto_delete import resolve_auto_delete_policy
+from backend.core.auto_delete import pressure_rule_ids, resolve_auto_delete_policy
 from backend.core.utils.datetime_utils import ensure_utc
 from backend.database.models import (
     Episode,
@@ -44,10 +45,8 @@ def candidate_scope(candidate: ReclaimCandidate) -> CandidateScope:
 
 async def _rule_context(
     db: AsyncSession, candidate: ReclaimCandidate
-) -> tuple[dict[int, dict[str, Any] | None], int, int]:
+) -> tuple[Sequence[ReclaimRule], GeneralSettings | None]:
     settings = (await db.execute(select(GeneralSettings))).scalars().first()
-    movie_delay = settings.auto_delete_movie_delay_days if settings else 14
-    series_delay = settings.auto_delete_series_delay_days if settings else 7
     rule_ids = list(candidate.matched_rule_ids or [])
     rules = (
         (await db.execute(select(ReclaimRule).where(ReclaimRule.id.in_(rule_ids))))
@@ -56,7 +55,7 @@ async def _rule_context(
         if rule_ids
         else []
     )
-    return {rule.id: rule.action for rule in rules}, movie_delay, series_delay
+    return rules, settings
 
 
 def _blocker_codes(blockers: list[CandidateDeletionBlocker]) -> list[str]:
@@ -86,7 +85,8 @@ async def candidate_status_payload(
     holds: CandidateBlockers | None = None,
     has_manual_schedule: bool | None = None,
 ) -> dict[str, Any]:
-    actions, movie_delay, series_delay = await _rule_context(db, candidate)
+    rules, settings = await _rule_context(db, candidate)
+    actions = {rule.id: rule.action for rule in rules}
     policy = resolve_auto_delete_policy(
         media_type=candidate.media_type,
         matched_rule_ids=candidate.matched_rule_ids,
@@ -94,9 +94,10 @@ async def candidate_status_payload(
         timer_started_at=candidate.auto_delete_timer_started_at,
         postponed_until=candidate.auto_delete_postponed_until,
         cancelled_at=candidate.auto_delete_cancelled_at,
-        rule_actions_by_id=actions,
-        movie_delay_days=movie_delay,
-        series_delay_days=series_delay,
+        rule_actions_by_id={rule.id: rule.action for rule in rules if rule.enabled},
+        movie_delay_days=settings.auto_delete_movie_delay_days if settings else 14,
+        series_delay_days=settings.auto_delete_series_delay_days if settings else 7,
+        storage_pressure_settings=settings,
     )
     movie = await db.get(Movie, candidate.movie_id) if candidate.movie_id else None
     series = await db.get(Series, candidate.series_id) if candidate.series_id else None
@@ -266,7 +267,7 @@ async def reconcile_candidate_schedule_events(db: AsyncSession) -> list[int]:
         rule_id
         for candidate in candidates
         for rule_id in (candidate.matched_rule_ids or [])
-    }
+    } - pressure_rule_ids(settings)
     rules = (
         (await db.execute(select(ReclaimRule).where(ReclaimRule.id.in_(rule_ids))))
         .scalars()

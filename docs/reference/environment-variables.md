@@ -32,6 +32,7 @@ This page is the reference for environment variables read by Reclaimerr, its Doc
 | `LOG_RETENTION_DAYS` | `30` | Number of days to keep rotated log files; values below 1 are raised to 1. |
 | `RECLAIMERR_COMMAND_WORKERS` | `2` | Number of internal durable command executors. Supported range is 1-8. |
 | `RECLAIMERR_TASK_ISOLATION` | `auto` | Set to `off` to run eligible heavy tasks in the API process instead of isolated child processes. |
+| `STORAGE_PRESSURE_LOCAL_ROOTS` | `[]` | JSON array of absolute directories approved for local disk-pressure checks, such as `["/media", "/mnt/archive"]`. Enter a listed directory in the Storage policy. Arr mount sources need no local directory configuration. |
 
 The generated `JWT_SECRET` and `ENCRYPTION_KEY` are written to `DATA_DIR/secrets.env` on first startup. Preserve that file when moving or restoring an instance or existing sessions and encrypted settings may stop working.
 
@@ -58,7 +59,7 @@ The image also sets `PYTHONDONTWRITEBYTECODE=1`, `PYTHONUNBUFFERED=1`, and `PIP_
 | `VITE_APP_CHANNEL` | Frontend build | Embeds the app channel (`dev` by default) into the built UI. Set during the Docker or desktop frontend build; changing the runtime container environment does not change an existing build. |
 | `CORS_ORIGIN` | Bundled desktop `.env` | Desktop launcher compatibility setting for its single UI origin. It maps this value to the backend's `CORS_ORIGINS`. |
 
-The desktop launcher also reads `API_HOST`, `API_PORT`, and `ADMIN_PASSWORD` from a bundled `.env`. It sets its data/static/frontend paths and API CORS origin itself, and generates persistent secrets in its user data directory.
+The desktop launcher also reads `API_HOST`, `API_PORT`, `ADMIN_PASSWORD`, and `STORAGE_PRESSURE_LOCAL_ROOTS` from a bundled `.env`. It sets its data/static/frontend paths and API CORS origin itself, and generates persistent secrets in its user data directory.
 
 ## Internal Process Variable
 
