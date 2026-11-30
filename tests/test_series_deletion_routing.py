@@ -31,6 +31,7 @@ from backend.models.live_playback import (
     PlaybackDeferred,
     PlaybackSnapshot,
 )
+from backend.services import notifications
 from backend.services.playback_guard import (
     PlaybackGuard,
     PlaybackOperation,
@@ -1120,12 +1121,19 @@ def test_episode_delete_scans_media_server_path_when_fallback_disabled(
             media = FakeMediaServer()
             _patch_services(monkeypatch, {config_ids[0]: sonarr}, media)
 
-            deleted = await cleanup._delete_episode_candidates(
-                restrict_to_ids=frozenset([candidate_id]),
-                approved_by="tester",
-            )
+            notify = AsyncMock()
+            monkeypatch.setattr(notifications, "notify_all_users", notify)
+            async with notifications.batch_cleanup_removal_notifications():
+                deleted = await cleanup._delete_episode_candidates(
+                    restrict_to_ids=frozenset([candidate_id]),
+                    approved_by="tester",
+                )
 
             assert deleted == 1
+            notify.assert_awaited_once()
+            assert notify.await_args.kwargs["context"]["removals"] == [
+                {"title": "Show", "scope": "S01E01", "file_name": "Show - S01E01.mkv"}
+            ]
             assert sonarr.deleted_episode_files == [900]
             assert media.deleted_items == []
             assert media.scanned_paths == ["/data/Show/Season 01/Show - S01E01.mkv"]

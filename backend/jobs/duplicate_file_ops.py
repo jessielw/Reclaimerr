@@ -79,6 +79,7 @@ from backend.services.duplicates import (
     DuplicateGroup,
     plan_duplicate_delete,
 )
+from backend.services.notifications import batch_cleanup_removal_notifications
 from backend.services.playback_guard import (
     PlaybackGuard,
     PlaybackOperation,
@@ -138,7 +139,7 @@ async def run_duplicate_delete_job(
     """Serialized with candidate scans and file ops, which touch the same rows."""
     token = current_job_id.set(job_id)
     try:
-        async with candidate_workflow_lock:
+        async with batch_cleanup_removal_notifications(), candidate_workflow_lock:
             return await _run_unlocked(job_id, payload)
     finally:
         current_job_id.reset(token)

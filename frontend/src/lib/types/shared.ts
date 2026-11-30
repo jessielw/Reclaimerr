@@ -169,6 +169,7 @@ export interface NotificationSetting {
   name: string | null;
   url: string;
   newCleanupCandidates: boolean;
+  cleanupFilesRemoved: boolean;
   requestApproved: boolean;
   requestDeclined: boolean;
   adminMessage: boolean;
@@ -199,6 +200,7 @@ export enum NotificationChannel {
 
 export enum NotificationType {
   NewCleanupCandidates = "new_cleanup_candidates",
+  CleanupFilesRemoved = "cleanup_files_removed",
   RequestApproved = "request_approved",
   RequestDeclined = "request_declined",
   AdminMessage = "admin_message",

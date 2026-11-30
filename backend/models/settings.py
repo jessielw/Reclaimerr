@@ -8,7 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from pydantic_core import PydanticCustomError
 
 from backend.database.models import User
-from backend.services.email_templates import TEMPLATE_EVENTS
 from backend.enums import (
     LeavingSoonCollectionSort,
     MediaType,
@@ -17,6 +16,7 @@ from backend.enums import (
     PageAccess,
     Service,
 )
+from backend.services.email_templates import TEMPLATE_EVENTS
 from backend.user_types import (
     DEFAULT_NEW_USER_ALLOWED_PAGES,
     MEDIA_SERVERS,
@@ -177,6 +177,7 @@ def default_notification_preferences() -> dict[str, dict[str, Any]]:
             "detail": "top_n_summary",
             "max_items": 5,
         },
+        NotificationType.CLEANUP_FILES_REMOVED.value: {"detail": "standard"},
         NotificationType.REQUEST_APPROVED.value: {"detail": "standard"},
         NotificationType.REQUEST_DECLINED.value: {"detail": "standard"},
         NotificationType.ADMIN_MESSAGE.value: {"detail": "standard"},
@@ -220,6 +221,7 @@ def normalize_notification_preferences(
             pass
 
     for notif_type in (
+        NotificationType.CLEANUP_FILES_REMOVED,
         NotificationType.REQUEST_APPROVED,
         NotificationType.REQUEST_DECLINED,
         NotificationType.ADMIN_MESSAGE,
@@ -260,6 +262,7 @@ class NotificationSettingItem(BaseModel):
     # system email only: recipient override, else the account email is used
     target_email: str | None = None
     new_cleanup_candidates: bool = False
+    cleanup_files_removed: bool = False
     request_approved: bool = False
     request_declined: bool = False
     admin_message: bool = False

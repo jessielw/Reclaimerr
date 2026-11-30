@@ -504,7 +504,7 @@ def _stub_scan_providers(monkeypatch):
     return playback, seerr
 
 
-def test_scan_notifies_only_for_inserted_candidates(monkeypatch):
+def test_scan_notifies_for_new_targets_and_skips_already_flagged_movies(monkeypatch):
     async def run():
         async with _database(monkeypatch) as sessions:
             _stub_scan_providers(monkeypatch)
@@ -516,7 +516,9 @@ def test_scan_notifies_only_for_inserted_candidates(monkeypatch):
             monkeypatch.setattr("backend.services.notifications.async_db", sessions)
 
             async with sessions() as db:
-                _, candidate_id, _, _ = await _seed(db, "movie_version", "media.size")
+                _, candidate_id, _, original = await _seed(
+                    db, "movie_version", "media.size"
+                )
                 candidate = await db.get(ReclaimCandidate, candidate_id)
                 candidate.created_at = datetime.now(UTC).replace(
                     tzinfo=None
@@ -536,6 +538,18 @@ def test_scan_notifies_only_for_inserted_candidates(monkeypatch):
                         size=2000,
                     )
                 )
+                db.add(
+                    MovieVersion(
+                        movie_id=original.movie_id,
+                        service=Service.PLEX,
+                        service_item_id="other-item",
+                        service_media_id="other-media",
+                        library_id="movies",
+                        library_name="Movies",
+                        path="/media/movie-other-version.mkv",
+                        size=1500,
+                    )
+                )
                 rule = (await db.scalars(select(ReclaimRule))).one()
                 definition = deepcopy(rule.definition)
                 definition["root"]["children"][0]["value"] = 3000
@@ -550,6 +564,20 @@ def test_scan_notifies_only_for_inserted_candidates(monkeypatch):
             assert [
                 candidate["media_title"] for candidate in context["candidates"]
             ] == ["New Movie"]
+
+            async with sessions() as db:
+                versions = (
+                    await db.scalars(
+                        select(ReclaimCandidate)
+                        .where(ReclaimCandidate.movie_id == original.movie_id)
+                        .order_by(ReclaimCandidate.id)
+                    )
+                ).all()
+                assert len(versions) == 2
+                assert versions[0].id == candidate_id
+                assert versions[0].auto_delete_timer_started_at == (
+                    FLAGGED_AT + timedelta(days=1)
+                )
 
             await cleanup.scan_cleanup_candidates()
             send.assert_awaited_once()

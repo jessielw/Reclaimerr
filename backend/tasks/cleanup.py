@@ -187,9 +187,11 @@ from backend.services.media_favorites_cache import media_favorites_snapshot_cach
 from backend.services.media_identity import load_media_identity_ownership
 from backend.services.media_watch_snapshot_cache import media_watch_snapshot_cache
 from backend.services.notifications import (
+    batch_cleanup_removal_notifications,
     build_cleanup_notification_context,
     notify_admins,
     notify_all_users,
+    record_cleanup_file_removal,
 )
 from backend.services.playback_guard import (
     PlaybackGuard,
@@ -6144,9 +6146,26 @@ async def _scan_with_db_impl(
             return None
 
         LOG.info(f"Found {len(rules)} enabled cleanup rules")
-        existing_candidate_ids = set(
-            (await db.scalars(select(ReclaimCandidate.id))).all()
-        )
+        existing_candidates = (
+            await db.execute(
+                select(
+                    ReclaimCandidate.id,
+                    ReclaimCandidate.movie_id,
+                    ReclaimCandidate.series_id,
+                    ReclaimCandidate.season_id,
+                    ReclaimCandidate.episode_id,
+                    ReclaimCandidate.delete_request_id,
+                )
+            )
+        ).all()
+        existing_candidate_ids = {row.id for row in existing_candidates}
+        # Movie versions share a title in the alert. A newly matched version
+        # should not announce a movie that was already a cleanup candidate.
+        existing_notification_targets = {
+            (row.movie_id, row.series_id, row.season_id, row.episode_id)
+            for row in existing_candidates
+            if row.delete_request_id is None
+        }
 
         favorites_ready, favorites_error = await _ensure_favorites_snapshot_if_enabled(
             db
@@ -6482,7 +6501,15 @@ async def _scan_with_db_impl(
         lifecycle_event_ids = await reconcile_candidate_schedule_events(db)
         if created_candidate_ids is not None and created_candidates:
             created_candidate_ids.extend(
-                candidate.id for candidate in created_candidates
+                candidate.id
+                for candidate in created_candidates
+                if (
+                    candidate.movie_id,
+                    candidate.series_id,
+                    candidate.season_id,
+                    candidate.episode_id,
+                )
+                not in existing_notification_targets
             )
         await db.commit()
         for lifecycle_event_id in lifecycle_event_ids:
@@ -9002,7 +9029,7 @@ async def _run_storage_pressure_if_enabled() -> None:
 
 async def delete_cleanup_candidates() -> dict[str, int]:
     """Serialize automatic deletion with other candidate workflows."""
-    async with candidate_workflow_lock:
+    async with batch_cleanup_removal_notifications(), candidate_workflow_lock:
         recorder = AutoDeleteRecorder()
         token = current_auto_delete.set(recorder)
         try:
@@ -9948,30 +9975,30 @@ async def _dispatch_reclaim_event(
         destination=destination_path,
         action="move" if action == "moved" else "delete",
     )
+    event = CandidateFileEvent(
+        action=action,
+        media_type=media_type,
+        title=title,
+        tmdb_id=tmdb_id,
+        candidate_id=candidate_id,
+        path=path,
+        local_path=local_path,
+        destination_path=destination_path,
+        service_type=service_type,
+        service_config_id=service_config_id,
+        movie_version_id=movie_version_id,
+        season_id=season_id,
+        season_number=season_number,
+        episode_id=episode_id,
+        episode_number=episode_number,
+    )
+    record_cleanup_file_removal(event)
     try:
-        await dispatch_candidate_file_event(
-            CandidateFileEvent(
-                action=action,
-                media_type=media_type,
-                title=title,
-                tmdb_id=tmdb_id,
-                candidate_id=candidate_id,
-                path=path,
-                local_path=local_path
-                if local_path is not None
-                else await _resolve_event_local_path(
-                    path, service_type=service_type, service_config_id=service_config_id
-                ),
-                destination_path=destination_path,
-                service_type=service_type,
-                service_config_id=service_config_id,
-                movie_version_id=movie_version_id,
-                season_id=season_id,
-                season_number=season_number,
-                episode_id=episode_id,
-                episode_number=episode_number,
+        if event.local_path is None:
+            event.local_path = await _resolve_event_local_path(
+                path, service_type=service_type, service_config_id=service_config_id
             )
-        )
+        await dispatch_candidate_file_event(event)
     except Exception as e:
         LOG.warning(f"Post-action webhook dispatch failed: {e}")
 
@@ -13753,6 +13780,19 @@ async def _delete_episode_candidates(
             await db.commit()
 
         deleted_count += 1
+        if cand_arr_action != "unmonitor_only":
+            record_cleanup_file_removal(
+                CandidateFileEvent(
+                    action="deleted",
+                    media_type=MediaType.SERIES,
+                    title=series_obj.title,
+                    tmdb_id=series_obj.tmdb_id,
+                    candidate_id=candidate.id,
+                    path=episode.path,
+                    season_number=season.season_number,
+                    episode_number=episode.episode_number,
+                )
+            )
         if sonarr_ref_config_id is not None and sonarr_ref_id is not None:
             sonarr_refresh_after_episode_ops.setdefault(
                 sonarr_ref_config_id, set()
@@ -16012,12 +16052,13 @@ async def delete_specific_candidates(
     *,
     playback_guard: PlaybackGuard | None = None,
 ) -> CandidateOperationResult:
-    return await _run_playback_guarded_candidates(
-        candidate_ids,
-        approved_by=approved_by,
-        moving=False,
-        playback_guard=playback_guard,
-    )
+    async with batch_cleanup_removal_notifications():
+        return await _run_playback_guarded_candidates(
+            candidate_ids,
+            approved_by=approved_by,
+            moving=False,
+            playback_guard=playback_guard,
+        )
 
 
 async def move_specific_candidates(

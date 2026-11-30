@@ -14,6 +14,7 @@ from backend.database.models import (
     User,
 )
 from backend.enums import MediaType, NotificationType, UserRole
+from backend.models.lifecycle_events import CandidateFileEvent
 from backend.services import notifications
 
 _SHARED_CHAT = "tgram://123456:ABCdef/987654"
@@ -47,6 +48,7 @@ async def sent(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
                     enabled=True,
                     admin_message=True,
                     new_cleanup_candidates=True,
+                    cleanup_files_removed=True,
                 )
             )
         # someone on a different chat must still hear about it
@@ -107,6 +109,51 @@ async def test_all_users_fan_out_is_deduplicated_too(
     )
 
     assert len(sent) == 2
+
+
+@pytest.mark.anyio
+async def test_cleanup_removal_alert_lists_completed_files_once(
+    sent: list[dict[str, Any]],
+) -> None:
+    movie = CandidateFileEvent(
+        action="deleted",
+        media_type=MediaType.MOVIE,
+        title="Movie",
+        path=r"C:\media\movies\Movie_4K.mkv",
+    )
+    episode = CandidateFileEvent(
+        action="unmonitored",
+        media_type=MediaType.SERIES,
+        title="Show",
+        path="/media/show/episode.mkv",
+        season_number=1,
+        episode_number=3,
+    )
+    for action in ("moved", "unmonitored_only", "profile_changed"):
+        async with notifications.batch_cleanup_removal_notifications():
+            notifications.record_cleanup_file_removal(
+                CandidateFileEvent(action=action, media_type=MediaType.MOVIE)
+            )
+    assert not sent
+
+    with pytest.raises(RuntimeError, match="next removal failed"):
+        async with notifications.batch_cleanup_removal_notifications():
+            notifications.record_cleanup_file_removal(movie)
+            async with notifications.batch_cleanup_removal_notifications():
+                notifications.record_cleanup_file_removal(movie)
+                notifications.record_cleanup_file_removal(episode)
+            assert not sent
+            raise RuntimeError("next removal failed")
+
+    assert len(sent) == 1
+    alert = sent[0]
+    assert alert["title"] == "Cleanup Files Removed"
+    assert "Removed **2** media items" in alert["message"]
+    assert "`Movie_4K.mkv`" in alert["message"]
+    assert "S01E03" in alert["message"]
+    assert "`episode.mkv`" in alert["message"]
+    assert "/media" not in alert["message"]
+    assert alert["event"]["context"]["removed_count"] == 2
 
 
 def test_discord_webhook_deduplication_preserves_thread_targets() -> None:

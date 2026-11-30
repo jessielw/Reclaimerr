@@ -192,6 +192,7 @@ class NotificationSetting(Base):
 
     # notification types
     new_cleanup_candidates: Mapped[bool] = mapped_column(Boolean, default=False)
+    cleanup_files_removed: Mapped[bool] = mapped_column(Boolean, default=False)
     request_approved: Mapped[bool] = mapped_column(Boolean, default=False)
     request_declined: Mapped[bool] = mapped_column(Boolean, default=False)
     admin_message: Mapped[bool] = mapped_column(Boolean, default=False)
