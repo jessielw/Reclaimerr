@@ -957,7 +957,10 @@ def test_season_multi_sonarr_uses_path_matched_ref(monkeypatch) -> None:
     asyncio.run(run())
 
 
-def test_season_survives_when_another_sonarr_still_holds_a_copy(monkeypatch) -> None:
+@pytest.mark.parametrize("removed_resolution", ["1080p", "2160p"])
+def test_season_survives_when_another_sonarr_still_holds_a_copy(
+    monkeypatch, removed_resolution
+) -> None:
     """A show held twice keeps its season record when only one copy is deleted.
 
     HD and UHD copies share a single Season row, because seasons are keyed by
@@ -979,8 +982,27 @@ def test_season_survives_when_another_sonarr_still_holds_a_copy(monkeypatch) -> 
                     season_path="/data2/Show/Season 01",
                     episode_path="/data2/Show/Season 01/Show - S01E01.mkv",
                 )
+                episode = (await db.scalars(select(Episode))).one()
+                other_resolution = "1080p" if removed_resolution == "2160p" else "2160p"
+                for root, resolution in [
+                    ("data1", other_resolution),
+                    ("data2", removed_resolution),
+                ]:
+                    db.add(
+                        EpisodeVersion(
+                            episode_id=episode.id,
+                            service=Service.PLEX,
+                            service_item_id="episode-key",
+                            service_media_id=root,
+                            library_id="tv",
+                            library_name="TV",
+                            path=f"/{root}/Show/Season 01/Show - S01E01.mkv",
+                            video_resolution=resolution,
+                        )
+                    )
+                await db.commit()
 
-            # the HD copy still has its files on disk
+            # The other copy still has its files on disk.
             surviving_sonarr = FakeSonarr(
                 {
                     arr_ids[0]: [
@@ -1030,6 +1052,10 @@ def test_season_survives_when_another_sonarr_still_holds_a_copy(monkeypatch) -> 
                 assert await db.get(ReclaimCandidate, candidate_id) is None
                 seasons = (await db.execute(select(Season))).scalars().all()
                 assert len(seasons) == 1
+                history = (await db.scalars(select(ReclaimHistory))).one()
+                assert (
+                    history.attributes["removed_copy_resolution"] == removed_resolution
+                )
         finally:
             await engine.dispose()
 
@@ -1865,9 +1891,9 @@ def _already_gone_case(
                     "deleted": deleted,
                     "candidate": await db.get(ReclaimCandidate, candidate_id),
                     "seasons": (await db.execute(select(Season))).scalars().all(),
-                    "history": (
-                        await db.execute(select(ReclaimHistory))
-                    ).scalars().all(),
+                    "history": (await db.execute(select(ReclaimHistory)))
+                    .scalars()
+                    .all(),
                     "media": media,
                     "sonarr": gone,
                     "other": sonarrs[config_ids[0]],
@@ -1899,9 +1925,7 @@ def test_season_already_removed_is_resolved_not_retried(monkeypatch) -> None:
 
 
 def test_season_already_removed_keeps_record_for_other_copy(monkeypatch) -> None:
-    out = _already_gone_case(
-        monkeypatch, empty_eps=_UNFILED_EPISODE, second_copy=True
-    )
+    out = _already_gone_case(monkeypatch, empty_eps=_UNFILED_EPISODE, second_copy=True)
 
     assert out["candidate"] is None
     assert len(out["seasons"]) == 1

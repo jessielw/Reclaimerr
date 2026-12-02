@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.22] - 2026-12-02
+
+### Added
+
+- The dashboard has a **Recently Removed** row for movie, show, season, and episode deletions. Cards open the matching History results and show the removed copy's quality when it is known.
+
+### Fixed
+
+- Cleanup scans skip previously removed season copies when Sonarr and local storage confirm their files are gone. In a merged HD and UHD library, a rule that targets UHD can skip the removed copy while the HD copy stays visible.
+
 ## [0.6.22] - 2026-11-30
 
 ### Added

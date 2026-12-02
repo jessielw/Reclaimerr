@@ -7319,7 +7319,7 @@ async def _collect_season_candidate_records(
             b.season_id for b in protected_season_result.scalars().all()
         }
 
-    records: list[MatchedCandidateRecord] = []
+    matches: list[tuple[Series, Season, MatchedCandidateRecord]] = []
 
     for series in all_series:
         if favorite_tmdb_ids and series.tmdb_id in favorite_tmdb_ids:
@@ -7376,19 +7376,80 @@ async def _collect_season_candidate_records(
             if not matched_rules:
                 continue
 
-            records.append(
-                MatchedCandidateRecord(
-                    media_type=MediaType.SERIES,
-                    series_id=series.id,
-                    season_id=season.id,
-                    matched_rule_ids=matched_rules,
-                    matched_criteria=matched_criteria,
-                    reason=_rule_reason_text(reasons),
-                    reason_data=reasons,
-                    estimated_space_bytes=season.size if season.size else None,
+            matches.append(
+                (
+                    series,
+                    season,
+                    MatchedCandidateRecord(
+                        media_type=MediaType.SERIES,
+                        series_id=series.id,
+                        season_id=season.id,
+                        matched_rule_ids=matched_rules,
+                        matched_criteria=matched_criteria,
+                        reason=_rule_reason_text(reasons),
+                        reason_data=reasons,
+                        estimated_space_bytes=season.size if season.size else None,
+                    ),
                 )
             )
 
+    return await _filter_removed_season_copies(db, matches, rules)
+
+
+async def _filter_removed_season_copies(
+    db: AsyncSession,
+    matches: list[tuple[Series, Season, MatchedCandidateRecord]],
+    rules: list[ReclaimRule],
+) -> list[MatchedCandidateRecord]:
+    """Use prior season removals to limit which matches need a live inventory check."""
+    history_keys = {
+        season.id: (series.tmdb_id, f"{series.title} S{season.season_number:02d}")
+        for series, season, _ in matches
+        if series.tmdb_id is not None
+    }
+    if not history_keys:
+        return [record for _, _, record in matches]
+
+    history = await db.execute(
+        select(ReclaimHistory.tmdb_id, ReclaimHistory.name)
+        .where(
+            ReclaimHistory.media_type == MediaType.SERIES,
+            ReclaimHistory.action.in_(("deleted", "unmonitored")),
+            ReclaimHistory.tmdb_id.in_({key[0] for key in history_keys.values()}),
+            ReclaimHistory.name.in_({key[1] for key in history_keys.values()}),
+        )
+        .distinct()
+    )
+    removed = set(history.tuples())
+    series_ids = {
+        series.id
+        for series, season, _ in matches
+        if history_keys.get(season.id) in removed
+    }
+    if not series_ids:
+        return [record for _, _, record in matches]
+
+    path_mappings = (
+        await db.scalars(select(GeneralSettings.path_mappings).limit(1))
+    ).first() or []
+    refs_by_series: dict[int, list[SeriesArrRef]] = defaultdict(list)
+    for ref in await db.scalars(
+        select(SeriesArrRef).where(SeriesArrRef.series_id.in_(series_ids))
+    ):
+        refs_by_series[ref.series_id].append(ref)
+
+    rules_by_id = {rule.id: rule for rule in rules}
+    records: list[MatchedCandidateRecord] = []
+    for series, season, record in matches:
+        if history_keys.get(season.id) in removed and await _season_targets_are_missing(
+            season, record, rules_by_id, refs_by_series[series.id], path_mappings
+        ):
+            LOG.debug(
+                f"Skipping '{series.title}' S{season.season_number:02d}: "
+                "previously removed season has no files in the targeted copies"
+            )
+        else:
+            records.append(record)
     return records
 
 
@@ -9595,32 +9656,139 @@ def _order_series_arr_refs(
     return ordered, proven_ref_ids
 
 
+def _local_sonarr_series_dir(
+    ref: SeriesArrRef,
+    path_mappings: list[dict[str, Any]],
+) -> Path | None:
+    if not ref.arr_series_path:
+        return None
+    series_path = Path(ref.arr_series_path)
+    if series_path.is_dir():
+        return series_path
+    resolved = resolve_path(
+        ref.arr_series_path,
+        path_mappings,
+        service_type=Service.SONARR.value,
+        service_config_id=ref.service_config_id,
+        warn_missing=False,
+    )
+    return resolved if resolved is not None and resolved.is_dir() else None
+
+
 def _season_folder_on_disk(
     ref: SeriesArrRef,
     season_number: int,
     path_mappings: list[dict[str, Any]],
 ) -> bool:
-    """True when this Sonarr copy's season folder still holds anything on disk.
-
-    Guards the "Sonarr has no files" shortcut: if the folder is still there,
-    Sonarr may simply not know about the files yet, so nothing is assumed.
-    """
-    if not ref.arr_series_path:
+    """True when this Sonarr copy's season folder still holds anything on disk."""
+    series_path = _local_sonarr_series_dir(ref, path_mappings)
+    if series_path is None:
         return False
-    series_path = Path(ref.arr_series_path)
-    if not series_path.is_dir():
-        resolved = resolve_path(
-            ref.arr_series_path,
-            path_mappings,
-            service_type=Service.SONARR.value,
-            service_config_id=ref.service_config_id,
-            warn_missing=False,
-        )
-        if resolved is None or not resolved.is_dir():
-            return False
-        series_path = resolved
     folder = find_season_folder(series_path, season_number)
     return bool(folder and folder.is_dir() and any(folder.iterdir()))
+
+
+def _season_copy_is_missing_on_disk(
+    ref: SeriesArrRef,
+    season: Season,
+    path_mappings: list[dict[str, Any]],
+    media_service_type: Service | None,
+) -> bool:
+    """Check an accessible Sonarr directory and known media paths inside it."""
+    try:
+        series_path = _local_sonarr_series_dir(ref, path_mappings)
+        if series_path is None:
+            return False
+        folder = find_season_folder(series_path, season.season_number)
+        if folder is not None and any(folder.iterdir()):
+            return False
+        root = normalize_fpath(series_path, strip_ending_slash=True)
+        for path in [season.path, *(season.episode_paths or [])]:
+            for variant in mapped_path_variants(
+                path,
+                path_mappings,
+                service_type=media_service_type.value if media_service_type else None,
+            ):
+                if not variant.startswith(root + "/"):
+                    continue
+                local_path = Path(variant)
+                if local_path.is_dir():
+                    if any(local_path.iterdir()):
+                        return False
+                elif local_path.exists():
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+async def _season_targets_are_missing(
+    season: Season,
+    record: MatchedCandidateRecord,
+    rules: dict[int, ReclaimRule],
+    refs: Sequence[SeriesArrRef],
+    path_mappings: list[dict[str, Any]],
+) -> bool:
+    if any(
+        _rule_action(rules[rule_id]).get("arr_action")
+        in {"unmonitor_only", ARR_ACTION_CHANGE_QUALITY_PROFILE}
+        for rule_id in record.matched_rule_ids
+    ):
+        return False
+
+    media_service_type = _main_media_server_type()
+    ordered, proven = _order_series_arr_refs(
+        refs,
+        [season.path, *(season.episode_paths or [])],
+        path_mappings,
+        media_service_type=media_service_type,
+    )
+    if not proven:
+        return False
+    allowed = _candidate_arr_config_ids(record, rules, "sonarr")
+    if allowed is None:
+        targets = [ref for ref in ordered if ref.id in proven]
+    else:
+        # The shared season can now point at the surviving copy. The rule's
+        # selected Sonarr instances still determine which files it targets.
+        targets = [ref for ref in ordered if ref.service_config_id in allowed]
+        if {ref.service_config_id for ref in targets} != allowed:
+            return False
+
+    for ref in targets:
+        client = service_manager.get_sonarr(ref.service_config_id)
+        if client is None or not await asyncio.to_thread(
+            _season_copy_is_missing_on_disk,
+            ref,
+            season,
+            path_mappings,
+            media_service_type,
+        ):
+            return False
+        try:
+            episodes = await client.get_episodes(
+                ref.arr_series_id, season.season_number
+            )
+        except Exception as exc:
+            LOG.debug(
+                f"Could not verify season {season.season_number} on Sonarr "
+                f"config {ref.service_config_id}: {type(exc).__name__}"
+            )
+            return False
+        for episode in episodes:
+            season_number = _sonarr_episode_season_number(episode)
+            if season_number is None:
+                return False
+            if season_number != season.season_number:
+                continue
+            file_id = _coerce_int(episode.get("episodeFileId"))
+            has_file = episode.get("hasFile")
+            if has_file is False and file_id in (None, 0):
+                continue
+            if has_file is None and file_id == 0:
+                continue
+            return False
+    return True
 
 
 async def _season_held_by_another_sonarr(
@@ -9668,6 +9836,40 @@ async def _season_held_by_another_sonarr(
         ):
             return True
     return False
+
+
+async def _removed_season_copy_resolution(
+    db: AsyncSession,
+    season_id: int,
+    arr_series_path: str,
+    sonarr_config_id: int | None,
+    path_mappings: list[dict[str, Any]],
+) -> str | None:
+    """Use the file inventory for the acted-on Sonarr root to label the removal."""
+    versions = await db.execute(
+        select(
+            EpisodeVersion.path,
+            EpisodeVersion.service,
+            EpisodeVersion.video_resolution,
+            EpisodeVersion.video_width,
+            EpisodeVersion.video_height,
+        )
+        .join(Episode, Episode.id == EpisodeVersion.episode_id)
+        .where(Episode.season_id == season_id)
+    )
+    resolutions = {
+        resolution or guesstimate_resolution(width, height, None)
+        for path, service, resolution, width, height in versions.tuples()
+        if _path_matches_arr_folder(
+            path,
+            arr_series_path,
+            path_mappings,
+            path_service_type=service.value,
+            arr_service_type=Service.SONARR.value,
+            arr_service_config_id=sonarr_config_id,
+        )
+    }
+    return next(iter(resolutions)) if len(resolutions) == 1 else None
 
 
 def _unprovable_series_arr_route(
@@ -13165,6 +13367,22 @@ async def _delete_season_candidates(
                     await _soft_remove_series_if_empty(db, candidate.series_id)
 
             if not season_already_removed:
+                attributes = _build_reclaim_history_attributes(
+                    season=season, sonarr_monitoring=monitoring_attributes
+                )
+                if season_kept_by_other_copy and arr_series_path:
+                    resolution = await _removed_season_copy_resolution(
+                        db,
+                        season.id,
+                        arr_series_path,
+                        sonarr_ref_config_id,
+                        path_mappings,
+                    )
+                    if resolution:
+                        attributes = {
+                            **(attributes or {}),
+                            "removed_copy_resolution": resolution,
+                        }
                 db.add(
                     ReclaimHistory(
                         approved_by=approved_by,
@@ -13172,9 +13390,7 @@ async def _delete_season_candidates(
                         tmdb_id=series_obj.tmdb_id,
                         name=f"{series_obj.title} S{season_number:02d}",
                         size=season.size,
-                        attributes=_build_reclaim_history_attributes(
-                            season=season, sonarr_monitoring=monitoring_attributes
-                        ),
+                        attributes=attributes,
                         action="unmonitored_only"
                         if cand_arr_action == "unmonitor_only"
                         else "unmonitored"

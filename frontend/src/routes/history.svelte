@@ -1,5 +1,6 @@
 ﻿<script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
+  import { router } from "svelte-spa-router";
   import HistoryIcon from "@lucide/svelte/icons/history";
   import RotateCw from "@lucide/svelte/icons/rotate-cw";
   import Search from "@lucide/svelte/icons/search";
@@ -63,6 +64,8 @@
 
   const _historySearchStore = createFilterState("history_search", "");
   const _historyMediaTypeStore = createFilterState("history_media_type", "all");
+  const historyQuery = new URLSearchParams(router.querystring ?? "");
+  const linkedMediaType = historyQuery.get("media_type");
   const _historySortStore = createFilterState("history_sort_order", "desc");
   const _historyPerPageStore = createPerPageState("history_per_page");
   const _activityStatusStore = createFilterState(
@@ -79,11 +82,14 @@
   let historyLoading = $state(true);
   let historyError = $state("");
   let historyPage = $state(1);
-  let historySearch = $state(_historySearchStore.getInitial());
+  let historySearch = $state(
+    historyQuery.get("search")?.slice(0, 200) ??
+      _historySearchStore.getInitial(),
+  );
   let historyMediaType = $state<MediaType | "all">(
-    _historyMediaTypeStore.getInitial() === "all"
-      ? "all"
-      : (_historyMediaTypeStore.getInitial() as MediaType),
+    linkedMediaType === MediaType.Movie || linkedMediaType === MediaType.Series
+      ? linkedMediaType
+      : (_historyMediaTypeStore.getInitial() as MediaType | "all"),
   );
   let historySortOrder = $state<"asc" | "desc">(
     _historySortStore.getInitial() === "asc" ? "asc" : "desc",

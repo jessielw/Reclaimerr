@@ -6,6 +6,7 @@
     mediaType: MediaType;
     title: string;
     subtitle: string;
+    detail?: string;
     posterUrl: string | null;
     tooltip: string[];
     href?: string;
@@ -23,7 +24,7 @@
 
   const COUNT_OPTIONS = [6, 12, 24];
   const posterClass =
-    "w-28 shrink-0 text-left cursor-pointer [&_*]:cursor-pointer";
+    "w-28 shrink-0 snap-start text-left cursor-pointer [&_*]:cursor-pointer";
   // matches the dashboard's own stats refresh
   const REFRESH_MS = 60000;
 
@@ -103,6 +104,9 @@
     {entry.title}
   </p>
   <p class="text-xs text-muted-foreground truncate">{entry.subtitle}</p>
+  {#if entry.detail}
+    <p class="text-xs text-muted-foreground truncate">{entry.detail}</p>
+  {/if}
 {/snippet}
 
 <section class="bg-card rounded-lg border border-border p-5">
@@ -159,7 +163,9 @@
   {:else if entries.length === 0}
     <p class="mt-4 text-muted-foreground text-center py-8">{emptyText}</p>
   {:else}
-    <div class="mt-4 flex gap-3 overflow-x-auto pb-2">
+    <div
+      class="mt-4 flex snap-x snap-proximity gap-3 overflow-x-auto overscroll-x-contain pb-2"
+    >
       {#each entries as entry (entry.key)}
         <Tooltip.Root>
           {#if entry.href}

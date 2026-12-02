@@ -25,9 +25,12 @@ from backend.database.models import (
     ProtectedMedia,
     ProtectionRequest,
     ReclaimCandidate,
+    ReclaimHistory,
     ReclaimRule,
     Season,
     Series,
+    SeriesArrRef,
+    ServiceConfig,
     User,
 )
 from backend.enums import MediaType, Service, UserRole
@@ -581,6 +584,133 @@ def test_scan_notifies_for_new_targets_and_skips_already_flagged_movies(monkeypa
 
             await cleanup.scan_cleanup_candidates()
             send.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("surviving_copy", [False, True])
+def test_scan_skips_removed_season_copy_until_files_return(
+    monkeypatch, tmp_path, surviving_copy
+):
+    async def run():
+        async with _database(monkeypatch) as sessions:
+            _stub_scan_providers(monkeypatch)
+            notify = AsyncMock()
+            monkeypatch.setattr(cleanup, "notify_all_users", notify)
+            monkeypatch.setattr(cleanup, "warn_requesters_before_deletion", AsyncMock())
+            monkeypatch.setattr(cleanup, "reconcile_candidate_arr_tags", AsyncMock())
+            monkeypatch.setattr("backend.core.task_tracking.async_db", sessions)
+            monkeypatch.setattr("backend.services.notifications.async_db", sessions)
+
+            removed_root = tmp_path / "removed-copy" / "Show"
+            removed_root.mkdir(parents=True)
+            removed_folder = removed_root / "Season 01"
+            if not surviving_copy:
+                removed_folder.mkdir()
+            async with sessions() as db:
+                rule_id, candidate_id, season_id, record = await _seed(
+                    db, "season", "media.size"
+                )
+                rule = await db.get(ReclaimRule, rule_id)
+                definition = deepcopy(rule.definition)
+                definition["root"]["children"][0]["value"] = 2000
+                rule.definition = definition
+                target = ServiceConfig(
+                    service_type=Service.SONARR, base_url="http://target", api_key="x"
+                )
+                db.add(target)
+                await db.flush()
+                db.add(
+                    SeriesArrRef(
+                        record.series_id,
+                        target.id,
+                        11,
+                        arr_series_path=str(removed_root),
+                    )
+                )
+                season = await db.get(Season, season_id)
+                listed_folder = removed_folder
+                other = None
+                if surviving_copy:
+                    listed_folder = tmp_path / "surviving-copy" / "Show" / "Season 01"
+                    listed_folder.mkdir(parents=True)
+                    (listed_folder / "episode.mkv").write_bytes(b"video")
+                    other = ServiceConfig(
+                        service_type=Service.SONARR,
+                        base_url="http://sibling",
+                        api_key="x",
+                        name="Sibling",
+                    )
+                    db.add(other)
+                    await db.flush()
+                    db.add(
+                        SeriesArrRef(
+                            record.series_id,
+                            other.id,
+                            22,
+                            arr_series_path=str(listed_folder.parent),
+                        )
+                    )
+                    rule.action = {
+                        **rule.action,
+                        "sonarr_service_config_ids": [target.id],
+                    }
+                season.path = str(listed_folder)
+                season.episode_paths = [str(listed_folder / "episode.mkv")]
+                db.add(
+                    ReclaimHistory(
+                        approved_by="auto",
+                        media_type=MediaType.SERIES,
+                        tmdb_id=102,
+                        name="Show S01",
+                        action="unmonitored",
+                    )
+                )
+                await db.commit()
+
+            target_sonarr = AsyncMock()
+            target_sonarr.get_episodes.return_value = (
+                []
+                if surviving_copy
+                else [{"seasonNumber": 1, "hasFile": False, "episodeFileId": 0}]
+            )
+            clients = {target.id: target_sonarr}
+            if other is not None:
+                other_sonarr = AsyncMock()
+                other_sonarr.get_episodes.return_value = [
+                    {"seasonNumber": 1, "hasFile": True, "episodeFileId": 200}
+                ]
+                clients[other.id] = other_sonarr
+            monkeypatch.setattr(cleanup.service_manager, "get_sonarr", clients.get)
+
+            target_sonarr.get_episodes.side_effect = ConnectionError()
+            await cleanup.scan_cleanup_candidates()
+            notify.assert_not_awaited()
+            async with sessions() as db:
+                await _assert_original(db, candidate_id)
+            target_sonarr.get_episodes.side_effect = None
+            target_sonarr.get_episodes.reset_mock()
+
+            for _ in range(2):
+                await cleanup.scan_cleanup_candidates()
+                notify.assert_not_awaited()
+                async with sessions() as db:
+                    assert (await db.scalars(select(ReclaimCandidate))).all() == []
+                    assert await db.get(Season, season_id) is not None
+            assert target_sonarr.get_episodes.await_count == 2
+            if other is not None:
+                clients[other.id].get_episodes.assert_not_awaited()
+
+            # A restored target must become a candidate even before Sonarr imports it.
+            removed_folder.mkdir(exist_ok=True)
+            (removed_folder / "episode.mkv").write_bytes(b"video")
+            await cleanup.scan_cleanup_candidates()
+            notify.assert_awaited_once()
+            assert notify.await_args.kwargs["context"]["created_count"] == 1
+            async with sessions() as db:
+                candidate = (await db.scalars(select(ReclaimCandidate))).one()
+                assert candidate.season_id == season_id
+                assert candidate.created_at > FLAGGED_AT
 
     asyncio.run(run())
 

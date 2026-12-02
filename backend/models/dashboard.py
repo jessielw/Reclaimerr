@@ -25,6 +25,15 @@ class DashboardLeavingSoonTitle(BaseModel):
     additional_count: int
 
 
+class DashboardRecentlyRemovedTitle(BaseModel):
+    id: int
+    media_type: MediaType
+    title: str | None
+    poster_url: str | None
+    removed_at: datetime
+    copy_resolution: str | None
+
+
 class DashboardKpis(BaseModel):
     total_movies: int
     total_series: int
