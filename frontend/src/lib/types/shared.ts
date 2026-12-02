@@ -1552,6 +1552,15 @@ export interface DashboardLeavingSoonTitle {
   additional_count: number;
 }
 
+export interface DashboardRecentlyRemovedTitle {
+  id: number;
+  media_type: MediaType;
+  title: string | null;
+  poster_url: string | null;
+  removed_at: string;
+  copy_resolution: string | null;
+}
+
 export interface DashboardKpis {
   total_movies: number;
   total_series: number;

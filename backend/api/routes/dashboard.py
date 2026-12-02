@@ -4,11 +4,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, literal, or_, select, union_all
+from sqlalchemy import and_, func, literal, or_, select, union_all
 from sqlalchemy.ext.asyncio.session import AsyncSession
 
 from backend.core.auth import require_page_access
-from backend.core.utils.datetime_utils import to_utc_isoformat
+from backend.core.utils.datetime_utils import ensure_utc, to_utc_isoformat
 from backend.database import get_db
 from backend.database.models import (
     Movie,
@@ -31,6 +31,7 @@ from backend.models.dashboard import (
     DashboardActivityItem,
     DashboardKpis,
     DashboardLeavingSoonTitle,
+    DashboardRecentlyRemovedTitle,
     DashboardRequestsSummary,
     DashboardResponse,
     DashboardServiceSummary,
@@ -50,6 +51,62 @@ async def get_dashboard_leaving_soon(
     limit: Annotated[int, Query(ge=1, le=200)] = 12,
 ) -> list[DashboardLeavingSoonTitle]:
     return await load_dashboard_leaving_soon(db, limit)
+
+
+@router.get(
+    "/dashboard/recently-removed", response_model=list[DashboardRecentlyRemovedTitle]
+)
+async def get_dashboard_recently_removed(
+    _user: Annotated[User, Depends(require_page_access(PageAccess.HISTORY))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 12,
+) -> list[DashboardRecentlyRemovedTitle]:
+    """Load completed removals with artwork from synced or soft-removed media."""
+    rows = await db.execute(
+        select(ReclaimHistory, func.coalesce(Movie.poster_url, Series.poster_url))
+        .outerjoin(
+            Movie,
+            and_(
+                ReclaimHistory.media_type == MediaType.MOVIE,
+                Movie.tmdb_id == ReclaimHistory.tmdb_id,
+            ),
+        )
+        .outerjoin(
+            Series,
+            and_(
+                ReclaimHistory.media_type == MediaType.SERIES,
+                Series.tmdb_id == ReclaimHistory.tmdb_id,
+            ),
+        )
+        .where(
+            ReclaimHistory.action.in_(("deleted", "unmonitored")),
+            ReclaimHistory.created_at.is_not(None),
+        )
+        .order_by(ReclaimHistory.created_at.desc(), ReclaimHistory.id.desc())
+        .limit(limit)
+    )
+    items = []
+    for entry, poster_url in rows.tuples():
+        if entry.created_at is None:
+            continue
+        attributes = entry.attributes or {}
+        # File-level records store that file's resolution. A season-wide
+        # resolution can describe a different copy in a merged library.
+        resolution = attributes.get(
+            "removed_copy_resolution",
+            attributes.get("resolution") if entry.path else None,
+        )
+        items.append(
+            DashboardRecentlyRemovedTitle(
+                id=entry.id,
+                media_type=entry.media_type,
+                title=entry.name,
+                poster_url=poster_url,
+                removed_at=ensure_utc(entry.created_at),
+                copy_resolution=resolution if isinstance(resolution, str) else None,
+            )
+        )
+    return items
 
 
 @router.get("/dashboard", response_model=DashboardResponse)

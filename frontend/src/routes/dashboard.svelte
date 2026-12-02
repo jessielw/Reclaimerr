@@ -5,6 +5,7 @@
   import Notice from "$lib/components/notice.svelte";
   import DashboardTile from "$lib/components/dashboard-tile.svelte";
   import RecentlyAdded from "$lib/components/media/recently-added.svelte";
+  import RecentlyRemoved from "$lib/components/media/recently-removed.svelte";
   import LeavingSoon from "$lib/components/media/leaving-soon.svelte";
   import {
     formatDate,
@@ -543,6 +544,8 @@
           </section>
 
           <LeavingSoon />
+
+          <RecentlyRemoved />
 
           <RecentlyAdded />
 

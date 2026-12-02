@@ -9838,6 +9838,40 @@ async def _season_held_by_another_sonarr(
     return False
 
 
+async def _removed_season_copy_resolution(
+    db: AsyncSession,
+    season_id: int,
+    arr_series_path: str,
+    sonarr_config_id: int | None,
+    path_mappings: list[dict[str, Any]],
+) -> str | None:
+    """Use the file inventory for the acted-on Sonarr root to label the removal."""
+    versions = await db.execute(
+        select(
+            EpisodeVersion.path,
+            EpisodeVersion.service,
+            EpisodeVersion.video_resolution,
+            EpisodeVersion.video_width,
+            EpisodeVersion.video_height,
+        )
+        .join(Episode, Episode.id == EpisodeVersion.episode_id)
+        .where(Episode.season_id == season_id)
+    )
+    resolutions = {
+        resolution or guesstimate_resolution(width, height, None)
+        for path, service, resolution, width, height in versions.tuples()
+        if _path_matches_arr_folder(
+            path,
+            arr_series_path,
+            path_mappings,
+            path_service_type=service.value,
+            arr_service_type=Service.SONARR.value,
+            arr_service_config_id=sonarr_config_id,
+        )
+    }
+    return next(iter(resolutions)) if len(resolutions) == 1 else None
+
+
 def _unprovable_series_arr_route(
     ordered_refs: Sequence[SeriesArrRef],
     proven_ref_ids: set[int],
@@ -13333,6 +13367,22 @@ async def _delete_season_candidates(
                     await _soft_remove_series_if_empty(db, candidate.series_id)
 
             if not season_already_removed:
+                attributes = _build_reclaim_history_attributes(
+                    season=season, sonarr_monitoring=monitoring_attributes
+                )
+                if season_kept_by_other_copy and arr_series_path:
+                    resolution = await _removed_season_copy_resolution(
+                        db,
+                        season.id,
+                        arr_series_path,
+                        sonarr_ref_config_id,
+                        path_mappings,
+                    )
+                    if resolution:
+                        attributes = {
+                            **(attributes or {}),
+                            "removed_copy_resolution": resolution,
+                        }
                 db.add(
                     ReclaimHistory(
                         approved_by=approved_by,
@@ -13340,9 +13390,7 @@ async def _delete_season_candidates(
                         tmdb_id=series_obj.tmdb_id,
                         name=f"{series_obj.title} S{season_number:02d}",
                         size=season.size,
-                        attributes=_build_reclaim_history_attributes(
-                            season=season, sonarr_monitoring=monitoring_attributes
-                        ),
+                        attributes=attributes,
                         action="unmonitored_only"
                         if cand_arr_action == "unmonitor_only"
                         else "unmonitored"
