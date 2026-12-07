@@ -17,6 +17,9 @@ class ScheduleMediaRequest(BaseModel):
     movie_version_id: int | None = Field(default=None, gt=0)
     season_id: int | None = Field(default=None, gt=0)
     episode_id: int | None = Field(default=None, gt=0)
+    # Series only: schedule just the files held by these Sonarr instances (a series kept
+    # in both HD and UHD has one copy per instance). Omitted means every copy.
+    arr_config_ids: list[int] | None = Field(default=None, min_length=1)
     scheduled_at: AwareDatetime
 
 

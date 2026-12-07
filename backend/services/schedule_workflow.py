@@ -6,12 +6,14 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.api_tokens import ApiPrincipal
+from backend.core.rule_actions import MANUAL_ARR_CONFIG_IDS
 from backend.core.workflow_locks import candidate_workflow_lock
 from backend.database.models import (
     BackgroundJob,
     DeleteRequest,
     ReclaimCandidate,
     ScheduledDeletion,
+    SeriesArrRef,
     User,
 )
 from backend.enums import BackgroundJobStatus, BackgroundJobType, MediaType
@@ -40,6 +42,30 @@ from backend.services.scheduled_deletions import (
 from backend.tasks.cleanup import request_leaving_soon_sync
 
 
+async def _checked_arr_config_ids(
+    db: AsyncSession, request: ScheduleMediaRequest
+) -> list[int] | None:
+    """The Sonarr instances a series schedule is limited to, each one holding the series."""
+    if not request.arr_config_ids:
+        return None
+    if request.media_type is MediaType.MOVIE:
+        raise HTTPException(422, "Movies are limited by version, not by instance")
+    ids = sorted(set(request.arr_config_ids))
+    held = set(
+        (
+            await db.scalars(
+                select(SeriesArrRef.service_config_id).where(
+                    SeriesArrRef.series_id == request.media_id,
+                    SeriesArrRef.service_config_id.in_(ids),
+                )
+            )
+        ).all()
+    )
+    if held != set(ids):
+        raise HTTPException(422, "The series is not held by one of those instances")
+    return ids
+
+
 async def create_media_schedule(
     db: AsyncSession, actor: DeletionActor, request: ScheduleMediaRequest
 ) -> ScheduledDeletionResponse:
@@ -51,6 +77,7 @@ async def create_media_schedule(
         raise HTTPException(422, "Series have no movie versions")
     if request.episode_id and not request.season_id:
         raise HTTPException(422, "An episode needs its season")
+    arr_config_ids = await _checked_arr_config_ids(db, request)
     # Never added to the session: it only describes the scope to schedule.
     stand_in = ReclaimCandidate(
         media_type=request.media_type,
@@ -60,7 +87,9 @@ async def create_media_schedule(
         season_id=request.season_id,
         episode_id=request.episode_id,
         matched_rule_ids=[],
-        matched_criteria={},
+        matched_criteria=(
+            {MANUAL_ARR_CONFIG_IDS: arr_config_ids} if arr_config_ids else {}
+        ),
         reason="Manually scheduled deletion",
     )
     async with candidate_workflow_lock:

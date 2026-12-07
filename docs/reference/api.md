@@ -112,7 +112,7 @@ curl -X POST \
 
 `GET /api/v1/leaving-soon` returns cleanup candidates with automatic deletion enabled, manually scheduled deletions, and delayed approved deletion requests in one paginated list. It requires `candidates:read` (also granted by `candidates:manage`) and is linked as `leaving_soon` in API discovery.
 
-Each item includes `source` (`candidate`, `manual`, or `delete_request`), `delete_at`, `state`, `delete_operation` (`delete` or `move`), `scope`, `size_bytes`, title, year, TMDB ID, and Reclaimerr media IDs. Movie versions include `movie_version_id`; TV scopes include series, season, and episode IDs and numbers where applicable. `candidate_id`, `scheduled_deletion_id`, and `delete_request_id` identify the originating records when present. Scheduled entries use the saved target snapshot; filesystem paths, routing settings, and account details are omitted.
+Each item includes `source` (`candidate`, `manual`, or `delete_request`), `delete_at`, `state`, `delete_operation` (`delete` or `move`), `scope`, `size_bytes`, title, year, TMDB ID, and Reclaimerr media IDs. Movie versions include `movie_version_id`; TV scopes include series, season, and episode IDs and numbers where applicable, and `arr_config_ids` when a manual schedule is limited to some Sonarr copies (`null` means every copy). `candidate_id`, `scheduled_deletion_id`, and `delete_request_id` identify the originating records when present. Scheduled entries use the saved target snapshot; filesystem paths, routing settings, and account details are omitted.
 
 `size_bytes` describes only the selected scope, using the cleanup estimate or that scope's size for candidates, and the saved estimate for schedules. Unknown sizes are `null`; known zero sizes are `0`. Use `media_server_items` to open the target directly on a media server.
 
@@ -162,7 +162,7 @@ Both movie endpoints include a `versions` array, ordered by Reclaimerr version I
 
 - `GET /api/v1/scheduled-deletions` lists active standalone and request-linked schedules. Pass `active_only=false` to include completed and canceled entries.
 - `GET /api/v1/scheduled-deletions/{id}` returns the saved target summary, `scheduled_at`, state, last error, and any linked `delete_request_id`.
-- `POST /api/v1/scheduled-deletions` creates a standalone manual schedule for a synced target. Send `media_type`, Reclaimerr `media_id`, and a timezone-aware future `scheduled_at`. Include `movie_version_id` for one movie copy, `season_id` for a season, or both `season_id` and `episode_id` for an episode.
+- `POST /api/v1/scheduled-deletions` creates a standalone manual schedule for a synced target. Send `media_type`, Reclaimerr `media_id`, and a timezone-aware future `scheduled_at`. Include `movie_version_id` for one movie copy, `season_id` for a season, or both `season_id` and `episode_id` for an episode. For a series kept in several Sonarr instances (for example HD and UHD), add `arr_config_ids` to limit the schedule to those instances' copies; each must be one of the series' `copies[].arr_config_id`. Omit it to schedule every copy.
 - `POST /api/v1/scheduled-deletions/{id}/reschedule` takes a new `scheduled_at`. `POST /api/v1/scheduled-deletions/{id}/cancel` cancels the schedule. For an approved request's schedule, both actions require `delete_requests:manage`. Standalone schedules require `scheduled_deletions:manage`.
 
 Delete request and schedule lists use `page` (default 1) and `per_page` (default 50, maximum 200). The response includes `items`, `total`, `page`, `per_page`, and `total_pages`.
@@ -188,6 +188,15 @@ curl -H "Authorization: Bearer $RECLAIMERR_TOKEN" \
 curl -X POST -H "Authorization: Bearer $RECLAIMERR_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"media_type":"movie","media_id":42,"movie_version_id":71,"scheduled_at":"2099-06-01T16:30:00Z"}' \
+  "https://reclaimerr.example/api/v1/scheduled-deletions"
+```
+
+To schedule only one copy of a series or season, read `copies` from `GET /api/v1/series/{id}` (or the list route): each entry has `arr_config_id`, `name`, `path`, and `arr_series_id`. Schedule with that `arr_config_id` in `arr_config_ids`:
+
+```bash
+curl -X POST -H "Authorization: Bearer $RECLAIMERR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"media_type":"series","media_id":42,"season_id":9,"arr_config_ids":[3],"scheduled_at":"2099-06-01T16:30:00Z"}' \
   "https://reclaimerr.example/api/v1/scheduled-deletions"
 ```
 

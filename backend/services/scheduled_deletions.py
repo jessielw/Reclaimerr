@@ -16,6 +16,7 @@ from backend.core.api_tokens import (
     ApiPrincipal,
 )
 from backend.core.auth import has_permission
+from backend.core.rule_actions import MANUAL_ARR_CONFIG_IDS
 from backend.core.utils.datetime_utils import ensure_utc
 from backend.core.utils.filesystem import mapped_path_variants, normalize_fpath
 from backend.database.models import (
@@ -384,6 +385,7 @@ async def snapshot_target(
         "version_path": _path(version.path) if version and version.path else None,
         "season_id": candidate.season_id,
         "episode_id": candidate.episode_id,
+        "arr_config_ids": (candidate.matched_criteria or {}).get(MANUAL_ARR_CONFIG_IDS),
         "season_number": season.season_number if season else None,
         "episode_number": episode.episode_number if episode else None,
         # media scheduled without a candidate has no stored estimate
@@ -646,7 +648,11 @@ async def resolve_target(
         season_id=season_id,
         episode_id=episode_id,
         matched_rule_ids=target["matched_rule_ids"],
-        matched_criteria={},
+        matched_criteria=(
+            {MANUAL_ARR_CONFIG_IDS: target["arr_config_ids"]}
+            if target.get("arr_config_ids")
+            else {}
+        ),
         reason="Manually scheduled deletion",
         reviewed=True,
         approved_for_deletion=True,

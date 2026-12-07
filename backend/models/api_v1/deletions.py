@@ -33,6 +33,8 @@ class ScheduledDeletionTarget(BaseModel):
     episode_id: int | None = None
     season_number: int | None = None
     episode_number: int | None = None
+    # Series only: the Sonarr instances the schedule is limited to; null means every copy.
+    arr_config_ids: list[int] | None = None
     estimated_space_bytes: int | None = None
     operation: Literal["delete", "move"]
 

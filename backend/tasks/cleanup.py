@@ -52,6 +52,7 @@ from backend.core.rule_actions import (
     ARR_ACTION_LIST_EXCLUSION,
     ARR_ACTION_MONITOR_NEW_SEASONS,
     ARR_ACTION_MONITOR_OR_EXCLUDE,
+    MANUAL_ARR_CONFIG_IDS,
     SEASON_FINALIZATION_ACTIONS,
     get_arr_service_config_ids,
 )
@@ -8249,6 +8250,11 @@ def _candidate_arr_config_ids(
         if rule_id in rules and rule_id not in _ordinary_auto_delete_exclusions.get()
     ]
     if not matched_rules:
+        # A manual schedule can name the instances it is limited to.
+        manual = (candidate.matched_criteria or {}).get(MANUAL_ARR_CONFIG_IDS)
+        if isinstance(manual, list):
+            ids = {i for i in manual if isinstance(i, int)}
+            return ids or None
         return None
 
     selected: set[int] = set()

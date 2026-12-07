@@ -22,14 +22,18 @@ from backend.database.models import (
     ProtectedMedia,
     ReclaimCandidate,
     Series,
+    SeriesArrRef,
+    ServiceConfig,
 )
 from backend.enums import MediaType
-from backend.models.api_v1 import MediaListResponse, MediaResponse
 from backend.models.api_v1.common import total_pages
 from backend.models.api_v1.media import (
     MovieListResponse,
     MovieResponse,
     MovieVersionResponse,
+    SeriesCopyResponse,
+    SeriesListResponse,
+    SeriesResponse,
 )
 
 router = APIRouter(tags=["v1:media"])
@@ -127,12 +131,37 @@ async def _movie_versions(
     return versions
 
 
+async def _series_copies(
+    db: AsyncSession, series_ids: list[int]
+) -> dict[int, list[SeriesCopyResponse]]:
+    """The Sonarr instances holding each series, one copy per instance."""
+    copies: dict[int, list[SeriesCopyResponse]] = defaultdict(list)
+    if series_ids:
+        rows = await db.execute(
+            select(SeriesArrRef, ServiceConfig.name)
+            .join(ServiceConfig, ServiceConfig.id == SeriesArrRef.service_config_id)
+            .where(SeriesArrRef.series_id.in_(series_ids))
+            .order_by(SeriesArrRef.service_config_id)
+        )
+        for ref, name in rows.all():
+            copies[ref.series_id].append(
+                SeriesCopyResponse(
+                    arr_config_id=ref.service_config_id,
+                    name=name,
+                    path=ref.arr_series_path,
+                    arr_series_id=ref.arr_series_id,
+                )
+            )
+    return copies
+
+
 def _series_response(
     series: Series,
     candidate_ids: dict[int, list[int]],
     protection_ids: dict[int, list[int]],
-) -> MediaResponse:
-    return MediaResponse(
+    copies: list[SeriesCopyResponse],
+) -> SeriesResponse:
+    return SeriesResponse(
         id=series.id,
         media_type=MediaType.SERIES,
         title=series.title,
@@ -152,6 +181,7 @@ def _series_response(
         removed_at=series.removed_at,
         candidate_ids=candidate_ids.get(series.id, []),
         protection_ids=protection_ids.get(series.id, []),
+        copies=copies,
     )
 
 
@@ -237,7 +267,7 @@ async def get_movie(
     return _movie_response(movie, candidates, protections, versions.get(movie.id, []))
 
 
-@router.get("/series", response_model=MediaListResponse)
+@router.get("/series", response_model=SeriesListResponse)
 async def list_series(
     _principal: Annotated[
         ApiPrincipal, Depends(require_api_scope(API_TOKEN_MEDIA_READ_SCOPE))
@@ -253,7 +283,7 @@ async def list_series(
     include_removed: bool = False,
     sort_by: Literal["title", "year", "added_at", "size"] = "title",
     sort_order: Literal["asc", "desc"] = "asc",
-) -> MediaListResponse:
+) -> SeriesListResponse:
     filters: list[ColumnElement[bool]] = []
     if not include_removed:
         filters.append(Series.removed_at.is_(None))
@@ -292,8 +322,12 @@ async def list_series(
     candidates, protections = await _related_ids(
         db, MediaType.SERIES, [row.id for row in rows]
     )
-    return MediaListResponse(
-        items=[_series_response(row, candidates, protections) for row in rows],
+    copies = await _series_copies(db, [row.id for row in rows])
+    return SeriesListResponse(
+        items=[
+            _series_response(row, candidates, protections, copies.get(row.id, []))
+            for row in rows
+        ],
         total=total,
         page=page,
         per_page=per_page,
@@ -301,18 +335,19 @@ async def list_series(
     )
 
 
-@router.get("/series/{media_id}", response_model=MediaResponse)
+@router.get("/series/{media_id}", response_model=SeriesResponse)
 async def get_series(
     media_id: int,
     _principal: Annotated[
         ApiPrincipal, Depends(require_api_scope(API_TOKEN_MEDIA_READ_SCOPE))
     ],
     db: Annotated[AsyncSession, Depends(get_db)],
-) -> MediaResponse:
+) -> SeriesResponse:
     series = await db.get(Series, media_id)
     if series is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Series not found"
         )
     candidates, protections = await _related_ids(db, MediaType.SERIES, [series.id])
-    return _series_response(series, candidates, protections)
+    copies = await _series_copies(db, [series.id])
+    return _series_response(series, candidates, protections, copies.get(series.id, []))
