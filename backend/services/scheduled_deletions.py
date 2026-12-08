@@ -16,7 +16,11 @@ from backend.core.api_tokens import (
     ApiPrincipal,
 )
 from backend.core.auth import has_permission
-from backend.core.rule_actions import MANUAL_ARR_CONFIG_IDS
+from backend.core.rule_actions import (
+    MANUAL_ARR_CONFIG_IDS,
+    MANUAL_ARR_FINISHED_IDS,
+    MANUAL_ARR_REMOVED_IDS,
+)
 from backend.core.utils.datetime_utils import ensure_utc
 from backend.core.utils.filesystem import mapped_path_variants, normalize_fpath
 from backend.database.models import (
@@ -649,7 +653,17 @@ async def resolve_target(
         episode_id=episode_id,
         matched_rule_ids=target["matched_rule_ids"],
         matched_criteria=(
-            {MANUAL_ARR_CONFIG_IDS: target["arr_config_ids"]}
+            {
+                MANUAL_ARR_CONFIG_IDS: target["arr_config_ids"],
+                **{
+                    key: target[field]
+                    for key, field in (
+                        (MANUAL_ARR_REMOVED_IDS, "removed_arr_config_ids"),
+                        (MANUAL_ARR_FINISHED_IDS, "finished_arr_config_ids"),
+                    )
+                    if target.get(field)
+                },
+            }
             if target.get("arr_config_ids")
             else {}
         ),
