@@ -406,6 +406,33 @@ async def snapshot_target(
     }
 
 
+def inventory_matches_snapshot(
+    current: dict[str, Any], saved: dict[str, Any], partly_removed: bool
+) -> bool:
+    """Compare inventories; after a partial run, allow only what shrank.
+
+    A sync after one copy was removed drops that copy's files, whatever path
+    form the media server uses for them. What is left must still be what was
+    scheduled: no file that was not in the snapshot, no changed size, and no
+    folder that holds none of the scheduled files.
+    """
+    if not partly_removed:
+        return current == saved
+    if current["unidentified_files"] != saved["unidentified_files"]:
+        return False
+    for path, size in current["files"].items():
+        if path not in saved["files"]:
+            return False
+        if size and saved["files"][path] and size != saved["files"][path]:
+            return False
+    saved_dirs = set(saved["directories"])
+    return all(
+        folder in saved_dirs
+        or any(path.startswith(folder + "/") for path in saved["files"])
+        for folder in current["directories"]
+    )
+
+
 def inventories_overlap(left: dict[str, Any], right: dict[str, Any]) -> bool:
     def hold_path(path: str) -> str:
         path = _path(path)
@@ -674,7 +701,11 @@ async def resolve_target(
     )
     if not verify_snapshot:
         return candidate
-    if await target_inventory(db, candidate) != target["inventory"]:
+    if not inventory_matches_snapshot(
+        await target_inventory(db, candidate),
+        target["inventory"],
+        bool(target.get("removed_arr_config_ids")),
+    ):
         raise HTTPException(
             409,
             "The scheduled file inventory changed; "

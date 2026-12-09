@@ -14142,19 +14142,31 @@ async def _require_separate_folders(
     for other in refs:
         if other.service_config_id in selected_ids:
             continue
-        other_folder = other.arr_series_path
-        if not other_folder:
-            client = service_manager.get_sonarr(other.service_config_id)
-            if client is not None:
-                other_folder = (await client.get_series(other.arr_series_id)).path
-            if not other_folder:
-                raise ValueError(
-                    f"{copy.label}: cannot tell where Sonarr config "
-                    f"{other.service_config_id}, which was not selected, keeps its copy"
+        # The synced path can be stale: ask the instance where it keeps the
+        # series now, and compare against the synced path as well.
+        client = service_manager.get_sonarr(other.service_config_id)
+        live_path: str | None = None
+        if client is not None:
+            try:
+                live_path = (await client.get_series(other.arr_series_id)).path
+            except PlaybackDeferred:
+                raise
+            except Exception as e:
+                LOG.warning(
+                    f"Could not read Sonarr config {other.service_config_id}: {e}"
                 )
-        theirs = _sonarr_copy_locations(
-            other_folder, other.service_config_id, path_mappings
-        )
+        if not live_path:
+            raise ValueError(
+                f"{copy.label}: cannot confirm where Sonarr config "
+                f"{other.service_config_id}, which was not selected, keeps its "
+                "copy now, so the folders cannot be shown to be separate"
+            )
+        theirs: set[str] = set()
+        for other_folder in (live_path, other.arr_series_path):
+            if other_folder:
+                theirs |= _sonarr_copy_locations(
+                    other_folder, other.service_config_id, path_mappings
+                )
         if any(_folders_overlap(a, b) for a in mine for b in theirs):
             raise ValueError(
                 f"{copy.label} shares its folder with Sonarr config "
@@ -14240,11 +14252,10 @@ async def _verify_selected_sonarr_copy(
 
     if action == "unmonitor" and episode_number is None:
         root = _local_sonarr_folder(folder, config_id, path_mappings)
+        # A season's folder can hold other files, or miss this season's: only
+        # the files Sonarr listed for it are removed, so it has no folder.
         if season_number is not None:
-            # flat layouts have no season folder; Sonarr removes the files then
-            copy.local_folder = (
-                find_season_folder(root, season_number) if root else None
-            )
+            pass
         elif root:
             copy.local_folder = root
         elif finished_before:
@@ -14307,7 +14318,9 @@ async def _remove_selected_sonarr_copy(
     elif episode_number is not None:
         for file_id in copy.file_ids:
             await client.delete_episode_file(file_id)
-    elif season_number is not None and copy.file_ids:
+    elif copy.file_ids and season_number is not None:
+        # Sonarr's own listing of this season's files, guarded and removed in
+        # one request: never a folder chosen by name
         await client.delete_season_files(copy.series_id, season_number)
     copy.applied = True
 

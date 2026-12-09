@@ -1,11 +1,13 @@
 """The scheduled worker must stay inside the Sonarr copies a schedule names."""
 
 import asyncio
+import shutil
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 from test_scheduled_deletions import database, due_job, seed
 
@@ -81,7 +83,10 @@ class MockSonarr:
         ]
 
     async def get_episode_files(self, series_id):
-        path = f"{self.reported}/Season 01/e1.mkv"
+        try:
+            path = f"{self.reported}/{self.file.relative_to(self.folder).as_posix()}"
+        except ValueError:
+            path = str(self.file)
         return [{"id": series_id * 100, "size": self.size, "path": path}]
 
     def _remove(self, *change):
@@ -127,6 +132,7 @@ async def run_schedule(
     mappings=lambda hd, uhd, ids: [],
     stored_paths=lambda hd, uhd: {"hd": hd.reported, "uhd": uhd.reported},
     retry=None,
+    between=None,
 ):
     """Schedule the named copies, run the worker, and report what is left."""
     hd = MockSonarr(tmp_path / "hd", 1, size=100)
@@ -242,6 +248,9 @@ async def run_schedule(
         ).state
         if retry:
             retry(hd, uhd)
+            if between:
+                await between(db, season.id, episode.id)
+                await db.commit()
             await schedule_workflow.reschedule_schedule(
                 db,
                 saved.id,
@@ -462,14 +471,67 @@ def test_a_missing_mapped_folder_never_falls_back_to_the_raw_path(
 
 def test_a_linked_folder_reaching_an_unselected_copy_is_refused(monkeypatch, tmp_path):
     def link(hd, uhd, refs):
-        season = uhd.file.parent
-        uhd.file.unlink()
-        season.rmdir()
-        season.symlink_to(hd.file.parent, target_is_directory=True)
+        root = uhd.folder
+        shutil.rmtree(root)
+        root.symlink_to(hd.folder, target_is_directory=True)
 
-    run = asyncio.run(run_schedule(monkeypatch, tmp_path, scope="season", prepare=link))
+    run = asyncio.run(run_schedule(monkeypatch, tmp_path, scope="series", prepare=link))
 
     assert "shares its folder" in run.error
+    assert_untouched(run, run.hd)
+
+
+def test_the_unselected_copys_live_path_is_checked_not_the_synced_one(
+    monkeypatch, tmp_path
+):
+    def moved_onto_uhd(hd, uhd, refs):
+        hd.reported = uhd.reported  # the synced path still says HD's own folder
+
+    run = asyncio.run(
+        run_schedule(monkeypatch, tmp_path, scope="series", prepare=moved_onto_uhd)
+    )
+
+    assert run.state == "failed"
+    assert "shares its folder" in run.error
+    assert run.uhd.file.exists() and not run.uhd.changes
+
+
+def test_a_live_path_that_cannot_be_read_stops_the_deletion(monkeypatch, tmp_path):
+    def unreadable(hd, uhd, refs):
+        async def down(series_id):
+            raise ValueError("connection refused")
+
+        hd.get_series = down
+
+    run = asyncio.run(
+        run_schedule(monkeypatch, tmp_path, scope="series", prepare=unreadable)
+    )
+
+    assert run.state == "failed"
+    assert "cannot confirm where Sonarr config" in run.error
+    assert run.uhd.file.exists() and not run.uhd.changes
+
+
+def test_a_season_removes_only_the_files_sonarr_listed(monkeypatch, tmp_path):
+    def mixed_layout(hd, uhd, refs):
+        # the folder named for the season holds other files; this season's
+        # file lives elsewhere
+        elsewhere = uhd.folder / "Specials Pack"
+        elsewhere.mkdir()
+        moved = elsewhere / "e1.mkv"
+        uhd.file.rename(moved)
+        unrelated = uhd.folder / "Season 01" / "other-show.mkv"
+        unrelated.write_bytes(b"y")
+        uhd.file = moved
+
+    run = asyncio.run(
+        run_schedule(monkeypatch, tmp_path, scope="season", prepare=mixed_layout)
+    )
+
+    assert run.state == "completed", run.error
+    assert not run.uhd.file.exists()
+    assert (run.uhd.folder / "Season 01" / "other-show.mkv").exists()
+    assert [change[0] for change in run.uhd.changes][-1] == "delete_season_files"
     assert_untouched(run, run.hd)
 
 
@@ -617,3 +679,104 @@ def test_rescheduling_before_sonarr_rescans_a_removed_folder(monkeypatch, tmp_pa
     assert (run.first_state, run.state) == ("failed", "completed"), run.error
     assert not run.uhd.file.exists()
     assert sorted(row.size for row in run.history) == [100, 400]
+
+
+async def hd_files_synced_away(db, season_id, episode_id):
+    """A library sync after HD's copy was removed: its files leave the inventory."""
+    season = await db.get(Season, season_id)
+    episode = await db.get(Episode, episode_id)
+    season.path = episode.path = None
+    season.size = episode.size = 0
+
+
+@pytest.mark.parametrize("scope", SCOPES)
+def test_a_retry_after_a_sync_only_touches_the_remaining_copy(
+    monkeypatch, tmp_path, scope
+):
+    hd_changes_before_retry = []
+
+    def break_uhd(hd, uhd, refs):
+        uhd.fail_delete = True
+
+    def repair(hd, uhd):
+        uhd.fail_delete = False
+        hd_changes_before_retry.append(list(hd.changes))
+
+    run = asyncio.run(
+        run_schedule(
+            monkeypatch,
+            tmp_path,
+            scope=scope,
+            select_copies=("hd", "uhd"),
+            behavior="remove_if_empty",
+            prepare=break_uhd,
+            retry=repair,
+            between=hd_files_synced_away,
+        )
+    )
+
+    assert (run.first_state, run.state) == ("failed", "completed"), run.error
+    assert not run.uhd.file.exists()
+    assert hd_changes_before_retry[0]
+    assert run.hd.changes == hd_changes_before_retry[0]  # the retry left HD alone
+
+
+def test_a_retry_still_rejects_changes_to_the_outstanding_copy(monkeypatch, tmp_path):
+    async def sync_adds_a_file(db, season_id, episode_id):
+        await hd_files_synced_away(db, season_id, episode_id)
+        season = await db.get(Season, season_id)
+        season.path = str(tmp_path / "uhd" / "Show" / "Season 01")
+        episode = await db.get(Episode, episode_id)
+        episode.path = str(tmp_path / "uhd" / "Show" / "Season 01" / "new.mkv")
+        episode.size = 5
+
+    def break_uhd(hd, uhd, refs):
+        uhd.fail_delete = True
+
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(
+            run_schedule(
+                monkeypatch,
+                tmp_path,
+                scope="episode",
+                select_copies=("hd", "uhd"),
+                behavior="remove_if_empty",
+                prepare=break_uhd,
+                retry=lambda hd, uhd: None,
+                between=sync_adds_a_file,
+            )
+        )
+
+    assert caught.value.status_code == 409
+
+
+def inventory(files, directories=()):
+    return {
+        "files": dict(files),
+        "directories": list(directories),
+        "unidentified_files": 0,
+    }
+
+
+SAVED = inventory(
+    {"/hd/S1/e1.mkv": 100, "/uhd/S1/e1.mkv": 400}, directories=["/hd/S1"]
+)
+
+
+@pytest.mark.parametrize(
+    "current,accepted",
+    [
+        # HD's copy synced away and the season now points at UHD's folder
+        (inventory({"/uhd/S1/e1.mkv": 400}, ["/uhd/S1"]), True),
+        (inventory({}, []), True),
+        # the outstanding copy was replaced or something new appeared
+        (inventory({"/uhd/S1/e1.mkv": 999}, ["/uhd/S1"]), False),
+        (inventory({"/uhd/S1/e1.REPACK.mkv": 400}, ["/uhd/S1"]), False),
+        (inventory({"/uhd/S1/e1.mkv": 400}, ["/elsewhere"]), False),
+    ],
+)
+def test_a_partial_retry_accepts_only_a_shrunken_inventory(current, accepted):
+    from backend.services.scheduled_deletions import inventory_matches_snapshot
+
+    assert inventory_matches_snapshot(current, SAVED, True) is accepted
+    assert inventory_matches_snapshot(current, SAVED, False) is (current == SAVED)
