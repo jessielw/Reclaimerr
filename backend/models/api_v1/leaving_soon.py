@@ -24,6 +24,9 @@ class LeavingSoonItem(BaseModel):
     season_number: int | None = None
     episode_id: int | None = None
     episode_number: int | None = None
+    # Series only: the Sonarr instances the removal is limited to (a manual schedule
+    # can name one copy); null means every copy.
+    arr_config_ids: list[int] | None = None
     title: str
     year: int | None = None
     tmdb_id: int | None = None

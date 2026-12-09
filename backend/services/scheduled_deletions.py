@@ -16,6 +16,12 @@ from backend.core.api_tokens import (
     ApiPrincipal,
 )
 from backend.core.auth import has_permission
+from backend.core.rule_actions import (
+    MANUAL_ARR_CONFIG_IDS,
+    MANUAL_ARR_FILE_INVENTORY,
+    MANUAL_ARR_FINISHED_IDS,
+    MANUAL_ARR_REMOVED_IDS,
+)
 from backend.core.utils.datetime_utils import ensure_utc
 from backend.core.utils.filesystem import mapped_path_variants, normalize_fpath
 from backend.database.models import (
@@ -384,6 +390,7 @@ async def snapshot_target(
         "version_path": _path(version.path) if version and version.path else None,
         "season_id": candidate.season_id,
         "episode_id": candidate.episode_id,
+        "arr_config_ids": (candidate.matched_criteria or {}).get(MANUAL_ARR_CONFIG_IDS),
         "season_number": season.season_number if season else None,
         "episode_number": episode.episode_number if episode else None,
         # media scheduled without a candidate has no stored estimate
@@ -398,6 +405,33 @@ async def snapshot_target(
         else "delete",
         "inventory": inventory,
     }
+
+
+def inventory_matches_snapshot(
+    current: dict[str, Any], saved: dict[str, Any], partly_removed: bool
+) -> bool:
+    """Compare inventories; after a partial run, allow only what shrank.
+
+    A sync after one copy was removed drops that copy's files, whatever path
+    form the media server uses for them. What is left must still be what was
+    scheduled: no file that was not in the snapshot, no changed size, and no
+    folder that holds none of the scheduled files.
+    """
+    if not partly_removed:
+        return current == saved
+    if current["unidentified_files"] != saved["unidentified_files"]:
+        return False
+    for path, size in current["files"].items():
+        if path not in saved["files"]:
+            return False
+        if size and saved["files"][path] and size != saved["files"][path]:
+            return False
+    saved_dirs = set(saved["directories"])
+    return all(
+        folder in saved_dirs
+        or any(path.startswith(folder + "/") for path in saved["files"])
+        for folder in current["directories"]
+    )
 
 
 def inventories_overlap(left: dict[str, Any], right: dict[str, Any]) -> bool:
@@ -646,7 +680,22 @@ async def resolve_target(
         season_id=season_id,
         episode_id=episode_id,
         matched_rule_ids=target["matched_rule_ids"],
-        matched_criteria={},
+        matched_criteria=(
+            {
+                MANUAL_ARR_CONFIG_IDS: target["arr_config_ids"],
+                **{
+                    key: target[field]
+                    for key, field in (
+                        (MANUAL_ARR_REMOVED_IDS, "removed_arr_config_ids"),
+                        (MANUAL_ARR_FINISHED_IDS, "finished_arr_config_ids"),
+                        (MANUAL_ARR_FILE_INVENTORY, "arr_file_inventory"),
+                    )
+                    if target.get(field)
+                },
+            }
+            if target.get("arr_config_ids")
+            else {}
+        ),
         reason="Manually scheduled deletion",
         reviewed=True,
         approved_for_deletion=True,
@@ -654,7 +703,14 @@ async def resolve_target(
     )
     if not verify_snapshot:
         return candidate
-    if await target_inventory(db, candidate) != target["inventory"]:
+    if not inventory_matches_snapshot(
+        await target_inventory(db, candidate),
+        target["inventory"],
+        bool(
+            target.get("removed_arr_config_ids")
+            or target.get("finished_arr_config_ids")
+        ),
+    ):
         raise HTTPException(
             409,
             "The scheduled file inventory changed; "

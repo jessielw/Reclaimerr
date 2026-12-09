@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -1096,6 +1096,34 @@ class SonarrClient:
         if status_code not in {200, 204}:
             raise ValueError(
                 f"Failed to delete episode file {episode_file_id} (status: {status_code})"
+            )
+
+    @observe_step(
+        "provider_delete",
+        subject="provider_request",
+        provider="sonarr",
+        reference="episode_file_ids",
+    )
+    async def delete_episode_files(self, episode_file_ids: Sequence[int]) -> None:
+        """Delete exactly these episode files in one request.
+
+        Args:
+            episode_file_ids: Sonarr episode file IDs
+        """
+        ids = list(dict.fromkeys(episode_file_ids))
+        if not ids:
+            return
+        await guard_arr_removal(self, Service.SONARR, ids, files=True)
+        status_code, _ = await self._make_request(
+            "DELETE",
+            "episodefile/bulk",
+            json={"episodeFileIds": ids},
+            timeout=120,
+            error_context=f"Failed to delete {len(ids)} episode files via Sonarr",
+        )
+        if status_code != 200:
+            raise ValueError(
+                f"Failed to delete {len(ids)} episode files (status: {status_code})"
             )
 
     @observe_step(

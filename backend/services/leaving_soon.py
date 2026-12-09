@@ -165,6 +165,7 @@ async def _load_leaving_soon_items(
                 season_number=target.get("season_number"),
                 episode_id=target.get("episode_id"),
                 episode_number=target.get("episode_number"),
+                arr_config_ids=target.get("arr_config_ids"),
                 title=target["title"],
                 year=target.get("year"),
                 tmdb_id=target.get("tmdb_id"),
