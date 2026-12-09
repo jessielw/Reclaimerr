@@ -14047,6 +14047,8 @@ class _SelectedSonarrCopy:
     files: list[str]
     # file ID -> (path, size) of those files, as verified for this run
     inventory: dict[str, tuple[str, int]] = field(default_factory=dict)
+    # Retried deletions may only remove files recorded by the first run.
+    retrying: bool = False
     # local directory to remove, when the action deletes folders itself
     local_folder: Path | None = None
     # progress, so an interrupted run still records what it did
@@ -14111,22 +14113,6 @@ def _local_sonarr_folder(
     return local if local is not None and local.is_dir() else None
 
 
-def _sonarr_copy_locations(
-    folder: str, config_id: int, path_mappings: list[dict[str, Any]]
-) -> set[str]:
-    """Where a Sonarr folder is, for telling copies apart."""
-    if local := _local_sonarr_folder(folder, config_id, path_mappings):
-        return {str(local)}
-    raw = normalize_fpath(folder, strip_ending_slash=True)
-    mapped = mapped_path_variants(
-        folder,
-        path_mappings,
-        service_type=Service.SONARR.value,
-        service_config_id=config_id,
-    ) - {raw}
-    return mapped or {raw}
-
-
 def _folders_overlap(first: str, second: str) -> bool:
     """Same directory or one inside the other, seeing through links and casing."""
     paths = [
@@ -14147,10 +14133,14 @@ def _folders_overlap(first: str, second: str) -> bool:
     return False
 
 
-def _sonarr_file_locations(
-    path: str, config_id: int, path_mappings: list[dict[str, Any]]
-) -> set[str]:
-    """Where a Sonarr file is, for telling copies apart."""
+def _verify_sonarr_location(
+    path: str,
+    config_id: int,
+    path_mappings: list[dict[str, Any]],
+    *,
+    directory: bool = False,
+) -> str:
+    """Resolve live paths against actual storage before comparing copies."""
     local = resolve_path(
         path,
         path_mappings,
@@ -14158,16 +14148,12 @@ def _sonarr_file_locations(
         service_config_id=config_id,
         warn_missing=False,
     )
-    if local is not None and local.exists():
-        return {str(local)}
-    raw = normalize_fpath(path)
-    mapped = mapped_path_variants(
-        path,
-        path_mappings,
-        service_type=Service.SONARR.value,
-        service_config_id=config_id,
-    ) - {raw}
-    return mapped or {raw}
+    if local is None or not (local.is_dir() if directory else local.is_file()):
+        raise ValueError(
+            f"Sonarr config {config_id}: cannot verify '{path}' on disk to show "
+            "the copies are separate; check the mount and path mapping"
+        )
+    return str(local.resolve(strict=True))
 
 
 # how many directory entries one folder may hold before the link scan gives up
@@ -14253,21 +14239,21 @@ async def _require_separate_folders(
     folders are also scanned for links between them, since a link need not
     lead to a file Sonarr lists.
     """
+    others = [ref for ref in refs if ref.service_config_id not in selected_ids]
+    if not others or not (whole_series or copy.files):
+        return
     # location -> the Sonarr path it stands for, None for the series folder
-    mine: dict[str, str | None] = {}
+    mine: dict[str, str | None] = {
+        _verify_sonarr_location(path, copy.config_id, path_mappings): path
+        for path in copy.files
+    }
     if whole_series:
-        mine = dict.fromkeys(
-            _sonarr_copy_locations(copy.folder, copy.config_id, path_mappings)
-        )
-        if copy.local_folder is not None:
-            mine[str(copy.local_folder)] = None
-    else:
-        for path in copy.files:
-            for location in _sonarr_file_locations(path, copy.config_id, path_mappings):
-                mine[location] = path
-    for other in refs:
-        if other.service_config_id in selected_ids:
-            continue
+        mine[
+            _verify_sonarr_location(
+                copy.folder, copy.config_id, path_mappings, directory=True
+            )
+        ] = None
+    for other in others:
         # The synced path can be stale: ask the instance where it keeps the
         # series now, and compare against the synced path as well.
         client = service_manager.get_sonarr(other.service_config_id)
@@ -14287,12 +14273,16 @@ async def _require_separate_folders(
                 f"{other.service_config_id}, which was not selected, keeps its "
                 "copy now, so the folders cannot be shown to be separate"
             )
-        theirs: set[str] = set()
-        for other_folder in (live_path, other.arr_series_path):
-            if other_folder:
-                theirs |= _sonarr_copy_locations(
-                    other_folder, other.service_config_id, path_mappings
-                )
+        theirs = {
+            _verify_sonarr_location(
+                live_path, other.service_config_id, path_mappings, directory=True
+            )
+        }
+        if other.arr_series_path and other.arr_series_path != live_path:
+            if cached := _local_sonarr_folder(
+                other.arr_series_path, other.service_config_id, path_mappings
+            ):
+                theirs.add(str(cached.resolve(strict=True)))
         for location, path in mine.items():
             if any(_folders_overlap(location, folder) for folder in theirs):
                 raise ValueError(
@@ -14330,27 +14320,20 @@ async def _require_separate_folders(
                     "was not selected, did not report a path for episode file "
                     f"{record.get('id')}, so it cannot be shown to be separate"
                 )
-            for location in _sonarr_file_locations(
+            location = _verify_sonarr_location(
                 their_path, other.service_config_id, path_mappings
-            ):
-                if any(_folders_overlap(location, removed) for removed in mine):
-                    raise ValueError(
-                        f"{copy.label} shares its folder with Sonarr config "
-                        f"{other.service_config_id}, which was not selected "
-                        f"(its file '{their_path}' is, or is inside, what this run "
-                        "would remove)"
-                    )
+            )
+            if any(_folders_overlap(location, removed) for removed in mine):
+                raise ValueError(
+                    f"{copy.label} shares its folder with Sonarr config "
+                    f"{other.service_config_id}, which was not selected "
+                    f"(its file '{their_path}' is, or is inside, what this run "
+                    "would remove)"
+                )
 
         if whole_series:
-            for other_folder in (live_path, other.arr_series_path):
-                if other_folder and (
-                    local := _local_sonarr_folder(
-                        other_folder, other.service_config_id, path_mappings
-                    )
-                ):
-                    _require_no_link_between(
-                        copy, other.service_config_id, str(local), mine
-                    )
+            for location in theirs:
+                _require_no_link_between(copy, other.service_config_id, location, mine)
             for location in mine:
                 if os.path.isdir(location):
                     _require_no_link_between(
@@ -14451,6 +14434,7 @@ async def _verify_selected_sonarr_copy(
             )
             for item in in_scope
         },
+        retrying=recorded is not None,
     )
     if recorded is not None and action != "unmonitor_only":
         # A retry: Sonarr may have replaced a file since the first run, and
@@ -14466,13 +14450,9 @@ async def _verify_selected_sonarr_copy(
                 f"first run ({', '.join(changed)}); {retry_remedy}"
             )
 
-    if action == "unmonitor" and episode_number is None:
+    if action == "unmonitor" and season_number is None and not copy.retrying:
         root = _local_sonarr_folder(folder, config_id, path_mappings)
-        # A season's folder can hold other files, or miss this season's: only
-        # the files Sonarr listed for it are removed, so it has no folder.
-        if season_number is not None:
-            pass
-        elif root:
+        if root:
             copy.local_folder = root
         elif file_ids:
             raise ValueError(
@@ -14485,7 +14465,11 @@ async def _verify_selected_sonarr_copy(
             refs,
             selected_ids,
             path_mappings,
-            whole_series=season_number is None,
+            whole_series=(
+                season_number is None
+                and not copy.retrying
+                and (action != "unmonitor" or copy.local_folder is not None)
+            ),
         )
     return copy
 
@@ -14506,9 +14490,11 @@ async def _remove_selected_sonarr_copy(
         if action in UNMONITOR_LIKE_ARR_ACTIONS:
             await client.unmonitor_series([copy.series_id])
         else:
+            if copy.retrying and copy.file_ids:
+                await client.delete_episode_files(copy.file_ids)
             await client.delete_series(
                 copy.series_id,
-                delete_files=True,
+                delete_files=not copy.retrying,
                 add_import_exclusion=add_import_exclusion,
             )
             copy.applied = copy.entry_removed = True

@@ -3,6 +3,7 @@
 import asyncio
 import shutil
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -111,7 +112,11 @@ class MockSonarr:
     async def delete_series(
         self, series_id, delete_files=True, add_import_exclusion=False
     ):
-        self._remove("delete_series", series_id)
+        if delete_files:
+            self._remove("delete_series", series_id)
+            shutil.rmtree(self.folder)
+        else:
+            self.changes.append(("delete_series_keep_files", series_id))
         self.entry_exists = False
 
     async def delete_episode_files(self, file_ids):
@@ -467,8 +472,32 @@ def test_a_missing_mapped_folder_never_falls_back_to_the_raw_path(
     )
 
     assert run.hd.file.exists()
-    if scope == "series":
-        assert "was not found" in run.error
+    assert run.state == "failed"
+    assert ("was not found" if scope == "series" else "cannot verify") in run.error
+    assert run.uhd.changes == []
+
+
+@pytest.mark.parametrize("scope", SCOPES)
+@pytest.mark.parametrize("remote_copy", ["hd", "uhd"])
+def test_a_copy_with_unverifiable_storage_blocks_deletion(
+    monkeypatch, tmp_path, scope, remote_copy
+):
+    original = MockSonarr.__init__
+
+    def remote_path(self, root, series_id, size):
+        original(self, root, series_id, size)
+        if root.name == remote_copy:
+            self.reported = str(tmp_path / "unmounted" / remote_copy / "Show")
+
+    monkeypatch.setattr(MockSonarr, "__init__", remote_path)
+    run = asyncio.run(
+        run_schedule(monkeypatch, tmp_path, scope=scope, behavior="remove_if_empty")
+    )
+
+    assert run.state == "failed"
+    assert "cannot verify" in run.error
+    assert "path mapping" in run.error
+    assert_untouched(run, run.hd, run.uhd)
 
 
 def test_a_linked_folder_reaching_an_unselected_copy_is_refused(monkeypatch, tmp_path):
@@ -792,7 +821,9 @@ def test_records_go_when_the_unselected_copy_has_no_files(monkeypatch, tmp_path,
 def test_events_name_only_what_was_removed(monkeypatch, tmp_path, scope, suffix):
     run = asyncio.run(run_schedule(monkeypatch, tmp_path, scope=scope))
 
-    assert [event["path"] for event in run.events] == [run.uhd.reported + suffix]
+    assert [Path(event["path"]) for event in run.events] == [
+        Path(run.uhd.reported + suffix)
+    ]
 
 
 def test_rescheduling_before_sonarr_rescans_a_removed_folder(monkeypatch, tmp_path):
@@ -956,6 +987,43 @@ def test_a_retry_after_a_sync_with_the_default_behavior(monkeypatch, tmp_path, s
     assert sorted(row.size for row in run.history) == [100, 400]
 
 
+@pytest.mark.parametrize("behavior", ["unmonitor", "remove_if_empty"])
+def test_a_whole_series_retry_leaves_unindexed_files_alone(
+    monkeypatch, tmp_path, behavior
+):
+    def break_uhd(hd, uhd, refs):
+        if behavior == "unmonitor":
+            refuse_uhd(hd, uhd, refs)
+        else:
+            uhd.fail_delete = True
+
+    def repair(hd, uhd):
+        if behavior == "unmonitor":
+            restore_uhd(uhd)
+        else:
+            uhd.fail_delete = False
+        (uhd.folder / "unindexed.mkv").write_bytes(b"new")
+
+    run = asyncio.run(
+        run_schedule(
+            monkeypatch,
+            tmp_path,
+            scope="series",
+            select_copies=("hd", "uhd"),
+            behavior=behavior,
+            prepare=break_uhd,
+            retry=repair,
+            between=hd_files_synced_away,
+        )
+    )
+
+    assert (run.first_state, run.state) == ("failed", "completed"), run.error
+    assert not run.uhd.file.exists()
+    assert (run.uhd.folder / "unindexed.mkv").read_bytes() == b"new"
+    assert ("delete_episode_files", run.uhd.file_id) in run.uhd.changes
+    assert run.uhd.entry_exists == (behavior == "unmonitor")
+
+
 @pytest.mark.parametrize("replaced", [True, False])
 @pytest.mark.parametrize("scope", SCOPES)
 def test_a_retry_deletes_only_what_the_first_run_saw_on_the_outstanding_copy(
@@ -1041,9 +1109,7 @@ def test_delete_episode_files_sends_exactly_the_given_ids():
     asyncio.run(delete([7, 8, 7]))
     method, endpoint = client._make_request.await_args.args
     assert (method, endpoint) == ("DELETE", "episodefile/bulk")
-    assert client._make_request.await_args.kwargs["json"] == {
-        "episodeFileIds": [7, 8]
-    }
+    assert client._make_request.await_args.kwargs["json"] == {"episodeFileIds": [7, 8]}
 
     client._make_request.return_value = (500, None)
     with pytest.raises(ValueError):
@@ -1058,9 +1124,7 @@ def inventory(files, directories=()):
     }
 
 
-SAVED = inventory(
-    {"/hd/S1/e1.mkv": 100, "/uhd/S1/e1.mkv": 400}, directories=["/hd/S1"]
-)
+SAVED = inventory({"/hd/S1/e1.mkv": 100, "/uhd/S1/e1.mkv": 400}, directories=["/hd/S1"])
 
 
 @pytest.mark.parametrize(
