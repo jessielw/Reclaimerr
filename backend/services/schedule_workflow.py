@@ -129,7 +129,11 @@ async def _refreshed_request_target(
     target = await snapshot_target(db, candidate)
     await _attach_media_server_items(db, [target])
     # what a partial run already removed must survive the new snapshot
-    for key in ("removed_arr_config_ids", "finished_arr_config_ids"):
+    for key in (
+        "removed_arr_config_ids",
+        "finished_arr_config_ids",
+        "arr_file_inventory",
+    ):
         if schedule.target.get(key):
             target[key] = schedule.target[key]
     return target

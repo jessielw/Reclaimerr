@@ -54,6 +54,7 @@ from backend.core.rule_actions import (
     ARR_ACTION_MONITOR_NEW_SEASONS,
     ARR_ACTION_MONITOR_OR_EXCLUDE,
     MANUAL_ARR_CONFIG_IDS,
+    MANUAL_ARR_FILE_INVENTORY,
     MANUAL_ARR_FINISHED_IDS,
     MANUAL_ARR_REMOVED_IDS,
     SEASON_FINALIZATION_ACTIONS,
@@ -14044,6 +14045,8 @@ class _SelectedSonarrCopy:
     size: int
     # Sonarr's paths of the files in scope
     files: list[str]
+    # file ID -> (path, size) of those files, as verified for this run
+    inventory: dict[str, tuple[str, int]] = field(default_factory=dict)
     # local directory to remove, when the action deletes folders itself
     local_folder: Path | None = None
     # progress, so an interrupted run still records what it did
@@ -14053,6 +14056,21 @@ class _SelectedSonarrCopy:
     @property
     def label(self) -> str:
         return f"Sonarr config {self.config_id}"
+
+
+def _recorded_file_inventory(raw: object) -> dict[str, tuple[str, int]] | None:
+    """A copy's files as an earlier run saw them; None when it never recorded.
+
+    A malformed entry is dropped, so the file it described counts as new.
+    """
+    if not isinstance(raw, dict):
+        return None
+    recorded: dict[str, tuple[str, int]] = {}
+    for key, entry in cast(dict[object, object], raw).items():
+        if isinstance(entry, list | tuple) and len(entry) == 2:
+            path, size = cast(Sequence[object], entry)
+            recorded[str(key)] = (str(path), _coerce_int(size) or 0)
+    return recorded
 
 
 def _is_copy_limited(candidate: ReclaimCandidate) -> bool:
@@ -14129,16 +14147,124 @@ def _folders_overlap(first: str, second: str) -> bool:
     return False
 
 
+def _sonarr_file_locations(
+    path: str, config_id: int, path_mappings: list[dict[str, Any]]
+) -> set[str]:
+    """Where a Sonarr file is, for telling copies apart."""
+    local = resolve_path(
+        path,
+        path_mappings,
+        service_type=Service.SONARR.value,
+        service_config_id=config_id,
+        warn_missing=False,
+    )
+    if local is not None and local.exists():
+        return {str(local)}
+    raw = normalize_fpath(path)
+    mapped = mapped_path_variants(
+        path,
+        path_mappings,
+        service_type=Service.SONARR.value,
+        service_config_id=config_id,
+    ) - {raw}
+    return mapped or {raw}
+
+
+# how many directory entries one folder may hold before the link scan gives up
+LINK_SCAN_LIMIT = 50_000
+
+
+class _LinkScanLimitError(Exception):
+    pass
+
+
+def _link_reaching(folder: str, targets: Iterable[str]) -> str | None:
+    """A link inside `folder` that resolves into or around one of `targets`.
+
+    Links are inspected, never followed. Raises _LinkScanLimitError past
+    LINK_SCAN_LIMIT entries and OSError when a directory cannot be read, so a
+    folder that was not fully looked at never passes.
+    """
+    wanted = list(targets)
+    visited = 0
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    for dirpath, dirnames, filenames in os.walk(
+        folder, followlinks=False, onerror=unreadable
+    ):
+        for name in (*dirnames, *filenames):
+            visited += 1
+            if visited > LINK_SCAN_LIMIT:
+                raise _LinkScanLimitError
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                target = os.path.realpath(path)
+                if any(_folders_overlap(target, other) for other in wanted):
+                    return path
+    return None
+
+
+def _require_no_link_between(
+    copy: _SelectedSonarrCopy,
+    other_id: int,
+    folder: str,
+    targets: Iterable[str],
+) -> None:
+    """Raise if `folder` holds a link reaching `targets`, or cannot be scanned."""
+    try:
+        link = _link_reaching(folder, targets)
+    except _LinkScanLimitError:
+        raise ValueError(
+            f"{copy.label}: '{folder}' holds more than {LINK_SCAN_LIMIT} entries, "
+            f"so it cannot be checked for links between this copy and Sonarr "
+            f"config {other_id}, which was not selected"
+        ) from None
+    except OSError as e:
+        raise ValueError(
+            f"{copy.label}: '{folder}' could not be checked for links between this "
+            f"copy and Sonarr config {other_id}, which was not selected ({e})"
+        ) from None
+    if link:
+        raise ValueError(
+            f"{copy.label} shares its folder with Sonarr config {other_id}, which "
+            f"was not selected ('{link}' is a link between the two copies)"
+        )
+
+
 async def _require_separate_folders(
     copy: _SelectedSonarrCopy,
     refs: Sequence[SeriesArrRef],
     selected_ids: set[int],
     path_mappings: list[dict[str, Any]],
+    *,
+    whole_series: bool,
 ) -> None:
-    """Raise unless no unselected copy can be reached by removing this one."""
-    mine = _sonarr_copy_locations(copy.folder, copy.config_id, path_mappings)
-    if copy.local_folder is not None:
-        mine.add(str(copy.local_folder))
+    """Raise unless nothing this run removes can be inside an unselected copy.
+
+    Removing a whole series is judged by its folder. A season or episode is
+    judged by the files that will be deleted, resolved one by one: a folder
+    inside the series root can be a link into another copy's tree.
+
+    The other direction is checked too: every file an unselected copy's
+    instance lists (all of them, whatever the scope) is resolved, and must not
+    be, or be inside, anything this run removes. For a whole series, both
+    folders are also scanned for links between them, since a link need not
+    lead to a file Sonarr lists.
+    """
+    # location -> the Sonarr path it stands for, None for the series folder
+    mine: dict[str, str | None] = {}
+    if whole_series:
+        mine = dict.fromkeys(
+            _sonarr_copy_locations(copy.folder, copy.config_id, path_mappings)
+        )
+        if copy.local_folder is not None:
+            mine[str(copy.local_folder)] = None
+    else:
+        for path in copy.files:
+            for location in _sonarr_file_locations(path, copy.config_id, path_mappings):
+                mine[location] = path
     for other in refs:
         if other.service_config_id in selected_ids:
             continue
@@ -14167,12 +14293,69 @@ async def _require_separate_folders(
                 theirs |= _sonarr_copy_locations(
                     other_folder, other.service_config_id, path_mappings
                 )
-        if any(_folders_overlap(a, b) for a in mine for b in theirs):
+        for location, path in mine.items():
+            if any(_folders_overlap(location, folder) for folder in theirs):
+                raise ValueError(
+                    f"{copy.label} shares its folder with Sonarr config "
+                    f"{other.service_config_id}, which was not selected"
+                    + (f" ('{path}' is inside it)" if path else "")
+                    + " (instances reporting the same path need their own path "
+                    "mappings)"
+                )
+
+        # Their side: a file of theirs can be, through a link, one this run
+        # removes. Every file is checked, not just the scheduled scope's.
+        their_files: list[dict[str, Any]] | None = None
+        if client is not None:
+            try:
+                their_files = list(await client.get_episode_files(other.arr_series_id))
+            except PlaybackDeferred:
+                raise
+            except Exception as e:
+                LOG.warning(
+                    f"Could not list files of Sonarr config "
+                    f"{other.service_config_id}: {e}"
+                )
+        if their_files is None:
             raise ValueError(
-                f"{copy.label} shares its folder with Sonarr config "
-                f"{other.service_config_id}, which was not selected (instances "
-                "reporting the same path need their own path mappings)"
+                f"{copy.label}: cannot list the files of Sonarr config "
+                f"{other.service_config_id}, which was not selected, so they "
+                "cannot be shown to be separate from this copy"
             )
+        for record in their_files:
+            their_path = str(record.get("path") or "")
+            if not their_path:
+                raise ValueError(
+                    f"{copy.label}: Sonarr config {other.service_config_id}, which "
+                    "was not selected, did not report a path for episode file "
+                    f"{record.get('id')}, so it cannot be shown to be separate"
+                )
+            for location in _sonarr_file_locations(
+                their_path, other.service_config_id, path_mappings
+            ):
+                if any(_folders_overlap(location, removed) for removed in mine):
+                    raise ValueError(
+                        f"{copy.label} shares its folder with Sonarr config "
+                        f"{other.service_config_id}, which was not selected "
+                        f"(its file '{their_path}' is, or is inside, what this run "
+                        "would remove)"
+                    )
+
+        if whole_series:
+            for other_folder in (live_path, other.arr_series_path):
+                if other_folder and (
+                    local := _local_sonarr_folder(
+                        other_folder, other.service_config_id, path_mappings
+                    )
+                ):
+                    _require_no_link_between(
+                        copy, other.service_config_id, str(local), mine
+                    )
+            for location in mine:
+                if os.path.isdir(location):
+                    _require_no_link_between(
+                        copy, other.service_config_id, location, theirs
+                    )
 
 
 async def _verify_selected_sonarr_copy(
@@ -14185,12 +14368,14 @@ async def _verify_selected_sonarr_copy(
     episode_number: int | None,
     action: ArrDeleteAction,
     path_mappings: list[dict[str, Any]],
-    finished_before: bool,
+    recorded: dict[str, tuple[str, int]] | None,
+    retry_remedy: str = "cancel and schedule it again",
 ) -> _SelectedSonarrCopy:
     """Prove a named instance still holds this series. Raises ValueError otherwise.
 
     Never substitutes the default client: a series ID means a different entry
-    on every instance.
+    on every instance. `recorded` is what an earlier run of the schedule saw
+    on this instance; a retry deletes nothing that differs from it.
     """
     label = f"Sonarr config {config_id}"
     ref = next((r for r in refs if r.service_config_id == config_id), None)
@@ -14238,6 +14423,17 @@ async def _verify_selected_sonarr_copy(
         for item in await client.get_episode_files(ref.arr_series_id)
     }
     in_scope = [records[file_id] for file_id in file_ids if file_id in records]
+    if action != "unmonitor_only":
+        unlisted = [
+            file_id
+            for file_id in file_ids
+            if file_id not in records or not records[file_id].get("path")
+        ]
+        if unlisted:
+            raise ValueError(
+                f"{label} did not report a path for episode files {unlisted}, "
+                "so they cannot be checked before deletion"
+            )
     copy = _SelectedSonarrCopy(
         config_id=config_id,
         series_id=ref.arr_series_id,
@@ -14248,7 +14444,27 @@ async def _verify_selected_sonarr_copy(
         file_ids=file_ids,
         size=sum(_coerce_int(item.get("size")) or 0 for item in in_scope),
         files=[str(item["path"]) for item in in_scope if item.get("path")],
+        inventory={
+            str(_coerce_int(item.get("id"))): (
+                str(item.get("path") or ""),
+                _coerce_int(item.get("size")) or 0,
+            )
+            for item in in_scope
+        },
     )
+    if recorded is not None and action != "unmonitor_only":
+        # A retry: Sonarr may have replaced a file since the first run, and
+        # the library may not have indexed the new one yet.
+        changed = sorted(
+            path
+            for key, (path, size) in copy.inventory.items()
+            if recorded.get(key) != (path, size)
+        )
+        if changed:
+            raise ValueError(
+                f"{label} lists files that were not there when this deletion was "
+                f"first run ({', '.join(changed)}); {retry_remedy}"
+            )
 
     if action == "unmonitor" and episode_number is None:
         root = _local_sonarr_folder(folder, config_id, path_mappings)
@@ -14258,16 +14474,19 @@ async def _verify_selected_sonarr_copy(
             pass
         elif root:
             copy.local_folder = root
-        elif finished_before:
-            # we removed the folder; Sonarr has not rescanned it yet
-            copy.file_ids, copy.files, copy.size = [], [], 0
         elif file_ids:
             raise ValueError(
                 f"{label} folder '{folder}' was not found by Reclaimerr (through "
                 "its path mapping, when one applies)"
             )
     if action != "unmonitor_only":
-        await _require_separate_folders(copy, refs, selected_ids, path_mappings)
+        await _require_separate_folders(
+            copy,
+            refs,
+            selected_ids,
+            path_mappings,
+            whole_series=season_number is None,
+        )
     return copy
 
 
@@ -14315,13 +14534,10 @@ async def _remove_selected_sonarr_copy(
         playback_step_completed("Removed folder " + str(copy.local_folder))
         if copy.local_folder.exists():
             raise ValueError(f"'{copy.local_folder}' still exists after removal")
-    elif episode_number is not None:
-        for file_id in copy.file_ids:
-            await client.delete_episode_file(file_id)
-    elif copy.file_ids and season_number is not None:
-        # Sonarr's own listing of this season's files, guarded and removed in
-        # one request: never a folder chosen by name
-        await client.delete_season_files(copy.series_id, season_number)
+    elif copy.file_ids:
+        # exactly the files that were verified, never a folder or a listing
+        # Sonarr builds for itself
+        await client.delete_episode_files(copy.file_ids)
     copy.applied = True
 
     if action == "remove_if_empty" and season_number is not None:
@@ -14457,10 +14673,36 @@ async def _delete_copy_limited_candidates(
         selected_ids = set(criteria[MANUAL_ARR_CONFIG_IDS])
         removed_before = set(criteria.get(MANUAL_ARR_REMOVED_IDS) or [])
         finished_before = set(criteria.get(MANUAL_ARR_FINISHED_IDS) or [])
+        recorded_raw = criteria.get(MANUAL_ARR_FILE_INVENTORY)
+        recorded_files: dict[str, object] = (
+            dict(recorded_raw) if isinstance(recorded_raw, dict) else {}
+        )
+        schedule_id = criteria.get("scheduled_deletion_id")
 
+        # Canceling is final for a deletion request (#529), so its schedule
+        # cannot be made again; the checks stay the same either way.
+        retry_remedy = (
+            "a deletion request cannot be scheduled again, so an administrator "
+            "must review this copy in Sonarr directly"
+            if candidate.delete_request_id is not None
+            else "cancel and schedule it again"
+        )
         copies: list[_SelectedSonarrCopy] = []
         errors: list[str] = []
-        for config_id in sorted(selected_ids - removed_before):
+        # a copy an earlier run finished is not looked at or touched again
+        for config_id in sorted(selected_ids - removed_before - finished_before):
+            recorded = _recorded_file_inventory(recorded_files.get(str(config_id)))
+            if (
+                recorded is None
+                and (removed_before or finished_before)
+                and action != "unmonitor_only"
+            ):
+                # every copy is recorded before the first one is touched
+                errors.append(
+                    f"Sonarr config {config_id} has no record of the files it held "
+                    f"when this deletion was first run; {retry_remedy}"
+                )
+                continue
             try:
                 copies.append(
                     await _verify_selected_sonarr_copy(
@@ -14472,7 +14714,8 @@ async def _delete_copy_limited_candidates(
                         episode_number=episode_number,
                         action=action,
                         path_mappings=path_mappings,
-                        finished_before=config_id in finished_before,
+                        recorded=recorded,
+                        retry_remedy=retry_remedy,
                     )
                 )
             except PlaybackDeferred:
@@ -14490,6 +14733,30 @@ async def _delete_copy_limited_candidates(
                 f"Nothing was removed from '{label}' by this run: {'; '.join(errors)}",
             )
             continue
+
+        fresh = {
+            str(copy.config_id): {
+                key: [path, size] for key, (path, size) in copy.inventory.items()
+            }
+            for copy in copies
+            if action != "unmonitor_only"
+            and _recorded_file_inventory(recorded_files.get(str(copy.config_id)))
+            is None
+        }
+        if fresh and schedule_id:
+            # What each copy held before anything was removed: a retry deletes
+            # only these files, whatever the library shows by then.
+            async with async_db() as db:
+                schedule = await db.get(ScheduledDeletion, schedule_id)
+                if schedule:
+                    schedule.target = {
+                        **schedule.target,
+                        "arr_file_inventory": {
+                            **(schedule.target.get("arr_file_inventory") or {}),
+                            **fresh,
+                        },
+                    }
+                    await db.commit()
 
         done: list[_SelectedSonarrCopy] = []
         deferred: PlaybackDeferred | None = None
@@ -14529,10 +14796,9 @@ async def _delete_copy_limited_candidates(
             )
         )
         applied = [copy for copy in copies if copy.applied]
-        # a copy that had no files was removed (and recorded) by an earlier run
+        # a copy with no files in scope removed nothing worth recording
         changed = [copy for copy in applied if keep_files or copy.file_ids]
         entries_removed = {copy.config_id for copy in copies if copy.entry_removed}
-        schedule_id = criteria.get("scheduled_deletion_id")
 
         async with async_db() as db:
             for copy in changed:

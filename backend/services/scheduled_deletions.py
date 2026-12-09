@@ -18,6 +18,7 @@ from backend.core.api_tokens import (
 from backend.core.auth import has_permission
 from backend.core.rule_actions import (
     MANUAL_ARR_CONFIG_IDS,
+    MANUAL_ARR_FILE_INVENTORY,
     MANUAL_ARR_FINISHED_IDS,
     MANUAL_ARR_REMOVED_IDS,
 )
@@ -687,6 +688,7 @@ async def resolve_target(
                     for key, field in (
                         (MANUAL_ARR_REMOVED_IDS, "removed_arr_config_ids"),
                         (MANUAL_ARR_FINISHED_IDS, "finished_arr_config_ids"),
+                        (MANUAL_ARR_FILE_INVENTORY, "arr_file_inventory"),
                     )
                     if target.get(field)
                 },
@@ -704,7 +706,10 @@ async def resolve_target(
     if not inventory_matches_snapshot(
         await target_inventory(db, candidate),
         target["inventory"],
-        bool(target.get("removed_arr_config_ids")),
+        bool(
+            target.get("removed_arr_config_ids")
+            or target.get("finished_arr_config_ids")
+        ),
     ):
         raise HTTPException(
             409,

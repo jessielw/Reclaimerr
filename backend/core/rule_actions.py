@@ -19,6 +19,7 @@ MANUAL_ARR_CONFIG_IDS = "manual_arr_config_ids"
 MANUAL_ARR_REMOVED_IDS = "manual_arr_removed_ids"
 # Named instances an earlier run of the schedule completed.
 MANUAL_ARR_FINISHED_IDS = "manual_arr_finished_ids"
+MANUAL_ARR_FILE_INVENTORY = "manual_arr_file_inventory"
 ARR_ACTION_LIST_EXCLUSION = "unmonitor_delete_list_exclusion"
 ARR_ACTION_MONITOR_OR_EXCLUDE = "unmonitor_delete_monitor_or_exclude"
 SEASON_FINALIZATION_ACTIONS = frozenset(
