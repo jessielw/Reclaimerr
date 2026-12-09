@@ -71,6 +71,8 @@ Operators: `equals`, `exists`, `greater_than`, `greater_than_or_equal`, `less_th
 | `series.library_season_count` | Library season count | series, season, episode |  |
 | `series.tmdb_season_count` | TMDB season count | series, season, episode |  |
 | `series.watched_percent` | Series watched (%) | series | 0-100 |
+| `sonarr.days_since_season_finale` | Days since season finale aired | season, episode | days |
+| `sonarr.days_since_season_last_aired` | Days since season's last episode aired | season, episode | days |
 | `subtitle.track_count` | Subtitle track count | movie_version |  |
 | `tmdb.days_since_first_air_date` | Days since first aired | series, season, episode | days |
 | `tmdb.days_since_last_air_date` | Days since last aired | series, season, episode | days |
@@ -123,12 +125,16 @@ Every operator here is valueless: omit `value`.
 | `playback_history.has_completed_watch` | Recorded completed watch | all | explicit provider completion; episode completion for TV targets |
 | `season.fully_watched` | Season fully watched | season, episode |  |
 | `season.is_latest_season` | Is latest season | season, episode |  |
+| `season.is_oldest_season` | Is oldest available season | season, episode |  |
 | `seerr.requested` | Seerr requested | all |  |
 | `seerr.requester_has_watched` | Seerr requester has watched | all |  |
 | `seerr.requester_watched_after_request` | Seerr requester watched after requesting | all |  |
 | `series.fully_watched` | Series fully watched | series |  |
 | `sonarr.latest_season_has_finale` | Latest season has finale | series |  |
 | `sonarr.latest_season_has_unaired_episodes` | Latest season has unaired episodes | series |  |
+| `sonarr.season_finished_airing` | Season finished airing | season, episode |  |
+| `sonarr.season_has_finale` | Season has finale | season, episode |  |
+| `sonarr.season_has_unaired_episodes` | Season has unaired episodes | season, episode |  |
 | `subtitle.has_forced` | Has forced subtitles | movie_version |  |
 | `tmdb.in_collection` | TMDB in collection | movie_version |  |
 | `video.dolby_vision` | Dolby Vision | movie_version, series, season |  |

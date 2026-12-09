@@ -75,6 +75,7 @@ from backend.core.rule_engine import (
     RULE_VALUE_UNAVAILABLE,
     SEASON_PARTIAL_VIEWER_FIELDS,
     SONARR_RULE_FIELDS,
+    SONARR_SEASON_RULE_FIELDS,
     TAG_SUBSTRING_OPERATORS,
     TARGET_EPISODE,
     TARGET_MOVIE_VERSION,
@@ -92,6 +93,7 @@ from backend.core.rule_engine import (
     SeerrRequestResolver,
     SonarrRuleDataResolver,
     SonarrRuleValue,
+    SonarrSeasonAirState,
     WatchCompletionResolver,
     WatchUserAliasResolver,
     collect_rule_conditions,
@@ -2712,6 +2714,51 @@ def _sonarr_episode_season_number(episode: Mapping[str, object]) -> int | None:
         return None
 
 
+def _sonarr_season_air_states(
+    episodes: Iterable[Mapping[str, object]],
+    now: datetime,
+) -> dict[int, SonarrSeasonAirState]:
+    """Summarize each season's air state from Sonarr episodes.
+
+    Episodes from every Sonarr instance holding the series are passed together,
+    so one instance still waiting on an episode keeps the season unfinished.
+    An episode without an air date is counted as unaired: Sonarr lists announced
+    episodes before they are scheduled.
+    """
+    by_season: dict[int, list[Mapping[str, object]]] = {}
+    for episode in episodes:
+        season_number = _sonarr_episode_season_number(episode)
+        if season_number is not None:
+            by_season.setdefault(season_number, []).append(episode)
+
+    states: dict[int, SonarrSeasonAirState] = {}
+    for season_number, season_episodes in by_season.items():
+        has_finale = False
+        has_unaired = False
+        aired_finales: list[datetime] = []
+        aired: list[datetime] = []
+        for episode in season_episodes:
+            air_date = _parse_sonarr_datetime(episode.get("airDateUtc"))
+            is_finale = str(episode.get("finaleType") or "").strip().lower() in {
+                "season",
+                "series",
+            }
+            has_finale = has_finale or is_finale
+            if air_date is None or air_date > now:
+                has_unaired = True
+                continue
+            aired.append(air_date)
+            if is_finale:
+                aired_finales.append(air_date)
+        states[season_number] = SonarrSeasonAirState(
+            has_finale=has_finale,
+            has_unaired_episodes=has_unaired,
+            finale_aired_at=max(aired_finales) if aired_finales else None,
+            last_aired_at=max(aired) if aired else None,
+        )
+    return states
+
+
 def _aggregate_sonarr_ref_field(
     states: Sequence[_SonarrRefRuleState],
     field: str,
@@ -2794,6 +2841,15 @@ async def _activate_sonarr_rule_data_for_rules(
         rule
         for rule in sonarr_rules
         if collect_rule_conditions(rule.definition, field=SONARR_STATUS_FIELD)
+    ]
+    season_air_rules = [
+        rule
+        for rule in sonarr_rules
+        if normalize_rule_target(rule) in {TARGET_SEASON, TARGET_EPISODE}
+        and any(
+            collect_rule_conditions(rule.definition, field=field)
+            for field in SONARR_SEASON_RULE_FIELDS
+        )
     ]
 
     query_options = [selectinload(Series.service_refs)]
@@ -2962,11 +3018,60 @@ async def _activate_sonarr_rule_data_for_rules(
         )
     )
 
+    season_air_states: dict[tuple[int, int], SonarrSeasonAirState] = {}
+    season_air_failed_series_ids: set[int] = set()
+
+    async def load_series_episodes(
+        series_id: int, state: _SonarrRefRuleState
+    ) -> list[dict[str, object]] | None:
+        client = clients.get(state.config_id)
+        if client is None:
+            return None
+        semaphore = semaphores.setdefault(
+            id(client), asyncio.Semaphore(SONARR_EPISODE_FETCH_CONCURRENCY)
+        )
+        try:
+            async with semaphore:
+                return await client.get_episodes(state.arr_series_id)
+        except Exception as exc:
+            errors.append(
+                f"config {state.config_id} series {state.arr_series_id} episodes: "
+                f"{summarize_error_message(str(exc))}"
+            )
+            return None
+
+    async def load_season_air_states(series_id: int) -> None:
+        states = states_by_series_id.get(series_id, [])
+        results = await asyncio.gather(
+            *(load_series_episodes(series_id, state) for state in states)
+        )
+        if not results or any(result is None for result in results):
+            season_air_failed_series_ids.add(series_id)
+            return
+        merged = _sonarr_season_air_states(
+            (episode for episodes in results if episodes for episode in episodes),
+            now,
+        )
+        for season_number, season_state in merged.items():
+            season_air_states[(series_id, season_number)] = season_state
+
+    if season_air_rules:
+        await asyncio.gather(
+            *(load_season_air_states(series_id) for series_id in states_by_series_id)
+        )
+
     final_values = _sonarr_values_by_series(series_ids, states_by_series_id)
-    SonarrRuleDataResolver(final_values).activate()
+    SonarrRuleDataResolver(final_values, season_air_states).activate()
 
     unavailable_series_ids: set[int] = set()
     preserve_protection_keys: set[SonarrProtectionPreserveKey] = set()
+    for series_id in season_air_failed_series_ids:
+        unavailable_series_ids.add(series_id)
+        for rule in season_air_rules:
+            if normalize_rule_outcome(rule) == RULE_OUTCOME_PROTECT and isinstance(
+                rule.id, int
+            ):
+                preserve_protection_keys.add((rule.id, series_id))
     for series_id, series in series_by_id.items():
         for rule in episode_state_rules:
             if (

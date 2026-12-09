@@ -26,6 +26,7 @@ from backend.core.rule_engine import (
     RankRuleDataResolver,
     SeerrRequestResolver,
     SonarrRuleDataResolver,
+    SonarrSeasonAirState,
     _season_watch_progress,
     evaluate_advanced_rule,
 )
@@ -68,6 +69,7 @@ from backend.tasks.cleanup import (
     _process_series_seasons,
     _reconcile_rule_managed_protections,
     _scan_with_db,
+    _sonarr_season_air_states,
     _SonarrRefRuleState,
     collect_rule_preview_matches,
     collect_rule_preview_matches_with_metadata,
@@ -458,7 +460,12 @@ class _SonarrEpisodeStateClientFake:
         if self._fail_episodes:
             raise RuntimeError("sonarr episodes unavailable")
         if season_number is None:
-            return []
+            return [
+                episode
+                for (key_series_id, _), episodes in self._episodes.items()
+                if key_series_id == series_id
+                for episode in episodes
+            ]
         return list(self._episodes.get((series_id, season_number), []))
 
     async def get_disk_space(self) -> list[dict[str, object]]:
@@ -2049,6 +2056,102 @@ class CleanupMediaRuleTests(unittest.TestCase):
         self.assertTrue(_evaluate_rule_for_season(series, season, rules[1], {}, []))
         self.assertTrue(
             _evaluate_rule_for_episode(series, season, episode, rules[2], {}, [])
+        )
+
+    def test_sonarr_season_air_states_summarize_each_season(self) -> None:
+        now = datetime(2026, 6, 1, tzinfo=UTC)
+        episodes = [
+            # season 1: finale aired 100 days ago
+            {"seasonNumber": 1, "airDateUtc": "2026-02-01T00:00:00Z"},
+            {
+                "seasonNumber": 1,
+                "airDateUtc": "2026-02-21T00:00:00Z",
+                "finaleType": "season",
+            },
+            # season 2: finale announced, last episode still to air
+            {"seasonNumber": 2, "airDateUtc": "2026-05-25T00:00:00Z"},
+            {
+                "seasonNumber": 2,
+                "airDateUtc": "2026-07-01T00:00:00Z",
+                "finaleType": "season",
+            },
+            # season 3: an announced episode with no air date yet
+            {"seasonNumber": 3, "airDateUtc": None},
+        ]
+
+        states = _sonarr_season_air_states(episodes, now)
+
+        self.assertTrue(states[1].has_finale)
+        self.assertFalse(states[1].has_unaired_episodes)
+        self.assertTrue(states[1].finished_airing)
+        self.assertEqual(states[1].finale_aired_at, datetime(2026, 2, 21, tzinfo=UTC))
+        self.assertTrue(states[2].has_finale)
+        self.assertTrue(states[2].has_unaired_episodes)
+        self.assertFalse(states[2].finished_airing)
+        self.assertIsNone(states[2].finale_aired_at)
+        self.assertEqual(states[2].last_aired_at, datetime(2026, 5, 25, tzinfo=UTC))
+        self.assertFalse(states[3].has_finale)
+        self.assertTrue(states[3].has_unaired_episodes)
+        self.assertIsNone(states[3].last_aired_at)
+
+    def test_sonarr_season_fields_describe_the_target_season(self) -> None:
+        now = datetime.now(UTC)
+        series = Series(title="Series", tmdb_id=2, size=20 * 1024**3)
+        series.id = 42
+        season_1 = Season(series_id=42, season_number=1, size=1024)
+        season_2 = Season(series_id=42, season_number=2, size=1024)
+        series.seasons = [season_1, season_2]
+        episode = Episode(season_id=1, episode_number=1, size=1024)
+        SonarrRuleDataResolver(
+            {42: {}},
+            {
+                (42, 1): SonarrSeasonAirState(
+                    has_finale=True,
+                    has_unaired_episodes=False,
+                    finale_aired_at=now - timedelta(days=120),
+                    last_aired_at=now - timedelta(days=120),
+                ),
+                (42, 2): SonarrSeasonAirState(
+                    has_finale=False,
+                    has_unaired_episodes=True,
+                    finale_aired_at=None,
+                    last_aired_at=now - timedelta(days=3),
+                ),
+            },
+        ).activate()
+
+        def rule(scope: str, field: str, operator: str, value: object = None):
+            return _make_single_condition_rule(
+                name=f"{field}-{scope}",
+                media_type=MediaType.SERIES,
+                target_scope=scope,
+                field=field,
+                operator=operator,
+                value=value,
+            )
+
+        finished = rule(TARGET_SEASON, "sonarr.season_finished_airing", "is_true")
+        grace = rule(
+            TARGET_SEASON, "sonarr.days_since_season_finale", "greater_than", 90
+        )
+        oldest = rule(TARGET_SEASON, "season.is_oldest_season", "is_true")
+        recent = rule(
+            TARGET_SEASON, "sonarr.days_since_season_last_aired", "less_than", 7
+        )
+        self.assertTrue(_evaluate_rule_for_season(series, season_1, finished, {}, []))
+        self.assertFalse(_evaluate_rule_for_season(series, season_2, finished, {}, []))
+        self.assertTrue(_evaluate_rule_for_season(series, season_1, grace, {}, []))
+        self.assertFalse(_evaluate_rule_for_season(series, season_2, grace, {}, []))
+        self.assertTrue(_evaluate_rule_for_season(series, season_1, oldest, {}, []))
+        self.assertFalse(_evaluate_rule_for_season(series, season_2, oldest, {}, []))
+        self.assertTrue(_evaluate_rule_for_season(series, season_2, recent, {}, []))
+
+        airing = rule(TARGET_EPISODE, "sonarr.season_has_unaired_episodes", "is_true")
+        self.assertTrue(
+            _evaluate_rule_for_episode(series, season_2, episode, airing, {}, [])
+        )
+        self.assertFalse(
+            _evaluate_rule_for_episode(series, season_1, episode, airing, {}, [])
         )
 
     def test_sonarr_series_status_requires_consistent_refs(self) -> None:
@@ -4762,6 +4865,149 @@ class CleanupScanIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([match.series_id for match in result.matches], [series_id])
         self.assertEqual(result.metadata.sonarr_unavailable_count, 0)
 
+    async def test_sonarr_season_air_rule_fetches_whole_series_once(self) -> None:
+        async with self._sessionmaker() as db:
+            config = ServiceConfig(
+                service_type=Service.SONARR,
+                base_url="http://sonarr-season-air",
+                api_key="x",
+                name="sonarr-season-air",
+                enabled=True,
+            )
+            rule = _make_single_condition_rule(
+                name="finished-seasons",
+                media_type=MediaType.SERIES,
+                target_scope="season",
+                field="sonarr.season_finished_airing",
+                operator="is_true",
+            )
+            series = Series(title="Season Air", tmdb_id=11010, size=1024)
+            db.add_all([config, rule, series])
+            await db.flush()
+            season_1 = _make_physical_season(series.id, 1)
+            season_2 = _make_physical_season(series.id, 2)
+            db.add_all(
+                [
+                    season_1,
+                    season_2,
+                    SeriesArrRef(
+                        series_id=series.id,
+                        service_config_id=config.id,
+                        arr_series_id=510,
+                        tmdb_id=series.tmdb_id,
+                    ),
+                ]
+            )
+            await db.commit()
+            config_id = config.id
+            season_1_id = season_1.id
+
+        past = datetime.now(UTC) - timedelta(days=30)
+        future = datetime.now(UTC) + timedelta(days=7)
+        fake_client = _SonarrEpisodeStateClientFake(
+            series=[SimpleNamespace(id=510, seasons=[])],
+            episodes={
+                (510, 1): [
+                    {
+                        "seasonNumber": 1,
+                        "airDateUtc": past.isoformat(),
+                        "finaleType": "season",
+                    }
+                ],
+                (510, 2): [
+                    {"seasonNumber": 2, "airDateUtc": past.isoformat()},
+                    {"seasonNumber": 2, "airDateUtc": future.isoformat()},
+                ],
+            },
+        )
+        previous_clients = cleanup_tasks.service_manager._sonarr_clients
+        previous_sonarr = cleanup_tasks.service_manager._sonarr
+        cleanup_tasks.service_manager._sonarr_clients = {
+            config_id: fake_client  # pyright: ignore[reportAttributeAccessIssue]
+        }
+        cleanup_tasks.service_manager._sonarr = None
+        try:
+            async with self._sessionmaker() as db:
+                rule = (await db.execute(select(ReclaimRule))).scalar_one()
+                # episode ordering is covered elsewhere; this test is about
+                # which season matches
+                with patch.object(
+                    cleanup_tasks.EpisodeOrderingSnapshot,
+                    "check_series",
+                    new=AsyncMock(return_value=None),
+                ):
+                    result = await collect_rule_preview_matches_with_metadata(
+                        db, [rule]
+                    )
+        finally:
+            cleanup_tasks.service_manager._sonarr_clients = previous_clients
+            cleanup_tasks.service_manager._sonarr = previous_sonarr
+
+        self.assertEqual(fake_client.episode_calls, [(510, None)])
+        self.assertEqual([match.season_id for match in result.matches], [season_1_id])
+        self.assertEqual(result.metadata.sonarr_unavailable_count, 0)
+
+    async def test_sonarr_season_air_failure_reports_unavailable(self) -> None:
+        async with self._sessionmaker() as db:
+            config = ServiceConfig(
+                service_type=Service.SONARR,
+                base_url="http://sonarr-season-air-fail",
+                api_key="x",
+                name="sonarr-season-air-fail",
+                enabled=True,
+            )
+            rule = _make_single_condition_rule(
+                name="airing-seasons",
+                media_type=MediaType.SERIES,
+                target_scope="season",
+                field="sonarr.season_has_unaired_episodes",
+                operator="is_false",
+            )
+            series = Series(title="Season Air Fail", tmdb_id=11011, size=1024)
+            db.add_all([config, rule, series])
+            await db.flush()
+            db.add_all(
+                [
+                    _make_physical_season(series.id, 1),
+                    SeriesArrRef(
+                        series_id=series.id,
+                        service_config_id=config.id,
+                        arr_series_id=511,
+                        tmdb_id=series.tmdb_id,
+                    ),
+                ]
+            )
+            await db.commit()
+            config_id = config.id
+
+        fake_client = _SonarrEpisodeStateClientFake(
+            series=[SimpleNamespace(id=511, seasons=[])],
+            fail_episodes=True,
+        )
+        previous_clients = cleanup_tasks.service_manager._sonarr_clients
+        previous_sonarr = cleanup_tasks.service_manager._sonarr
+        cleanup_tasks.service_manager._sonarr_clients = {
+            config_id: fake_client  # pyright: ignore[reportAttributeAccessIssue]
+        }
+        cleanup_tasks.service_manager._sonarr = None
+        try:
+            async with self._sessionmaker() as db:
+                rule = (await db.execute(select(ReclaimRule))).scalar_one()
+                with patch.object(
+                    cleanup_tasks.EpisodeOrderingSnapshot,
+                    "check_series",
+                    new=AsyncMock(return_value=None),
+                ):
+                    result = await collect_rule_preview_matches_with_metadata(
+                        db, [rule]
+                    )
+        finally:
+            cleanup_tasks.service_manager._sonarr_clients = previous_clients
+            cleanup_tasks.service_manager._sonarr = previous_sonarr
+
+        self.assertEqual(result.matches, [])
+        self.assertEqual(result.metadata.sonarr_unavailable_count, 1)
+
     async def test_sonarr_status_rule_uses_bulk_series_without_episode_fetch(
         self,
     ) -> None:
@@ -6564,9 +6810,7 @@ class CleanupScanIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(fake_plex.calls), 1)
         self.assertEqual(fake_plex.calls[0]["movie_title"], "Expiring Films")
-        self.assertEqual(
-            fake_plex.calls[0]["series_title"], "Leaving Soon [Series]"
-        )
+        self.assertEqual(fake_plex.calls[0]["series_title"], "Leaving Soon [Series]")
 
         async with self._sessionmaker() as db:
             settings = (await db.execute(select(GeneralSettings))).scalar_one()
@@ -6615,9 +6859,7 @@ class CleanupScanIntegrationTests(unittest.IsolatedAsyncioTestCase):
             db.add(version)
             await db.commit()
 
-        fake_plex = _LeavingSoonSyncServiceFake(
-            fail_delete_titles={"Old A [Movies]"}
-        )
+        fake_plex = _LeavingSoonSyncServiceFake(fail_delete_titles={"Old A [Movies]"})
         previous_plex = cleanup_tasks.service_manager._plex
         previous_jellyfin = cleanup_tasks.service_manager._jellyfin
         previous_emby = cleanup_tasks.service_manager._emby
