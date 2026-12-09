@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `GET /api/v1/series` and `/api/v1/series/{id}` list each series' Sonarr `copies`, and `POST /api/v1/scheduled-deletions` accepts `arr_config_ids` to schedule a series, season, or episode on just those instances' copies (for example UHD but not HD). Scheduled entries and `GET /api/v1/leaving-soon` report the limit. A limited deletion verifies each named instance before touching any, never falls back to another instance or a media server delete, and keeps the library records while another copy remains.
 
+### Changed
+
+- Sonarr season file deletes and copy-limited episode file deletes now share one bulk-delete path, so both get the same playback guard and error handling. The copy-deletion symlink tests skip on systems that cannot create symlinks (Windows without Developer Mode).
+
 ## [0.6.23] - 2026-12-02
 
 ### Added
