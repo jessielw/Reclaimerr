@@ -2,6 +2,7 @@
 
 import asyncio
 import shutil
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +38,21 @@ from backend.services.playback_guard import PlaybackGuard
 from backend.tasks import cleanup
 
 SCOPES = ["series", "season", "episode"]
+
+
+def _can_symlink() -> bool:
+    """Windows refuses symlinks without admin rights or Developer Mode."""
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            (Path(folder) / "link").symlink_to(folder, target_is_directory=True)
+        except OSError:
+            return False
+    return True
+
+
+requires_symlinks = pytest.mark.skipif(
+    not _can_symlink(), reason="creating symlinks is not permitted here"
+)
 
 
 class MockSonarr:
@@ -500,6 +516,7 @@ def test_a_copy_with_unverifiable_storage_blocks_deletion(
     assert_untouched(run, run.hd, run.uhd)
 
 
+@requires_symlinks
 def test_a_linked_folder_reaching_an_unselected_copy_is_refused(monkeypatch, tmp_path):
     def link(hd, uhd, refs):
         root = uhd.folder
@@ -512,6 +529,7 @@ def test_a_linked_folder_reaching_an_unselected_copy_is_refused(monkeypatch, tmp
     assert_untouched(run, run.hd)
 
 
+@requires_symlinks
 @pytest.mark.parametrize("scope", ["season", "episode"])
 def test_a_linked_season_folder_reaching_an_unselected_copy_is_refused(
     monkeypatch, tmp_path, scope
@@ -535,6 +553,7 @@ def test_a_linked_season_folder_reaching_an_unselected_copy_is_refused(
     assert_library_kept(run)
 
 
+@requires_symlinks
 @pytest.mark.parametrize("scope", SCOPES)
 def test_an_unselected_season_folder_linking_into_the_selected_copy_is_refused(
     monkeypatch, tmp_path, scope
@@ -559,6 +578,7 @@ def test_an_unselected_season_folder_linking_into_the_selected_copy_is_refused(
     assert run.history == []
 
 
+@requires_symlinks
 @pytest.mark.parametrize("scope", ["season", "episode"])
 def test_an_unselected_file_linked_to_the_selected_one_is_refused(
     monkeypatch, tmp_path, scope
@@ -576,6 +596,7 @@ def test_an_unselected_file_linked_to_the_selected_one_is_refused(
     assert_untouched(run, run.hd, run.uhd)
 
 
+@requires_symlinks
 def test_an_unlisted_link_in_the_unselected_folder_stops_a_series(
     monkeypatch, tmp_path
 ):
@@ -593,6 +614,7 @@ def test_an_unlisted_link_in_the_unselected_folder_stops_a_series(
     assert_untouched(run, run.hd, run.uhd)
 
 
+@requires_symlinks
 def test_a_link_in_the_selected_folder_into_the_unselected_one_stops_a_series(
     monkeypatch, tmp_path
 ):
@@ -608,6 +630,7 @@ def test_a_link_in_the_selected_folder_into_the_unselected_one_stops_a_series(
     assert_untouched(run, run.hd, run.uhd)
 
 
+@requires_symlinks
 def test_links_elsewhere_do_not_stop_a_series(monkeypatch, tmp_path):
     def unrelated_links(hd, uhd, refs):
         shared = tmp_path / "shared"
