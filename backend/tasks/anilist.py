@@ -238,8 +238,8 @@ async def _fetch_anilist_metadata(
         batch = anilist_ids[index : index + ANILIST_BATCH_SIZE]
         if index > 0:
             await asyncio.sleep(ANILIST_MIN_INTERVAL_SECONDS)
-        payload = await _post_anilist_batch(session=session, anilist_ids=batch)
-        for alias_data in payload.values():
+        payload = await _post_anilist_batch_tolerant(session=session, anilist_ids=batch)
+        for alias_data in payload:
             if not isinstance(alias_data, dict):
                 continue
             media_id = alias_data.get("id")
@@ -251,6 +251,38 @@ async def _fetch_anilist_metadata(
                 "favourites": alias_data.get("favourites"),
             }
     return results
+
+
+async def _post_anilist_batch_tolerant(
+    *,
+    session: niquests.AsyncSession,
+    anilist_ids: list[int],
+) -> list[Any]:
+    """Post a batch, splitting it on HTTP 404 so one deleted Media ID is skipped.
+
+    AniList answers a whole aliased query with 404 when any one ID no longer
+    exists, so halve the batch until the dead ID is isolated.
+    """
+    try:
+        data = await _post_anilist_batch(session=session, anilist_ids=anilist_ids)
+        return list(data.values())
+    except niquests.exceptions.HTTPError as exc:
+        status = _safe_status_code(getattr(exc.response, "status_code", None))
+        if status != 404:
+            raise
+
+    if len(anilist_ids) == 1:
+        LOG.warning(f"AniList id {anilist_ids[0]} not found (404); skipping it")
+        return []
+
+    mid = len(anilist_ids) // 2
+    merged: list[Any] = []
+    for half in (anilist_ids[:mid], anilist_ids[mid:]):
+        await asyncio.sleep(ANILIST_MIN_INTERVAL_SECONDS)
+        merged.extend(
+            await _post_anilist_batch_tolerant(session=session, anilist_ids=half)
+        )
+    return merged
 
 
 async def _post_anilist_batch(

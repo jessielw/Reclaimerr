@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Sonarr season file deletes and copy-limited episode file deletes now share one bulk-delete path, so both get the same playback guard and error handling. The copy-deletion symlink tests skip on systems that cannot create symlinks (Windows without Developer Mode).
 
+### Fixed
+
+- The AniList ratings refresh no longer fails every run when one AniList ID has been deleted. AniList answers a whole batch with HTTP 404 in that case, so the batch is now split until the dead ID is isolated and skipped with a warning, and the rest still refresh. (#576)
+
 ## [0.6.23] - 2026-12-02
 
 ### Added
