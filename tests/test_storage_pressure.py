@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -749,6 +750,235 @@ def test_series_uses_latest_import_and_refuses_files_on_another_mount(
             client.delete_series.assert_awaited_once_with(
                 8, delete_files=False, add_import_exclusion=True
             )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def _sonarr_policy(policy):
+    return policy.model_copy(
+        update={
+            "source": StoragePressureSource(
+                service_type="sonarr", service_config_id=2, path="/media"
+            )
+        }
+    )
+
+
+async def _seed_two_seasons(session, records, *, target_scope):
+    """Series with S01 (files 1, 2) and S02 (file 3); one candidate of the scope."""
+    series = Series(title="Series", tmdb_id=11)
+    rule = ReclaimRule(
+        name="Pressure",
+        media_type=MediaType.SERIES,
+        target_scope=target_scope,
+        action={"auto_delete_enabled": True, "arr_action": "delete"},
+    )
+    session.add_all([series, rule])
+    await session.flush()
+    seasons = {
+        number: Season(series_id=series.id, season_number=number) for number in (1, 2)
+    }
+    session.add_all(seasons.values())
+    await session.flush()
+    episodes = {
+        record["id"]: Episode(
+            season_id=seasons[record["seasonNumber"]].id,
+            episode_number=record["id"],
+            path=record["path"],
+        )
+        for record in records
+    }
+    session.add_all(
+        [
+            *episodes.values(),
+            SeriesArrRef(series_id=series.id, service_config_id=2, arr_series_id=8),
+        ]
+    )
+    await session.flush()
+    candidate = ReclaimCandidate(
+        media_type=MediaType.SERIES,
+        matched_rule_ids=[rule.id],
+        matched_criteria={},
+        reason="pressure",
+        series_id=series.id,
+        season_id=seasons[1].id,
+        episode_id=episodes[2].id if target_scope == "episode" else None,
+    )
+    session.add(candidate)
+    await session.commit()
+    return rule, candidate
+
+
+def _season_records():
+    return [
+        {**_arr_file(1, "/media/tv/Series/s01e01.mkv", 7), "seasonNumber": 1},
+        {**_arr_file(2, "/media/tv/Series/s01e02.mkv", 9), "seasonNumber": 1},
+        {**_arr_file(3, "/media/tv/Series/s02e03.mkv", 20), "seasonNumber": 2},
+    ]
+
+
+def _sonarr_episodes(records, *, shared=False):
+    episodes = [
+        {
+            "id": 100 + record["id"],
+            "seasonNumber": record["seasonNumber"],
+            "episodeNumber": record["id"],
+            "episodeFileId": record["id"],
+        }
+        for record in records
+    ]
+    if shared:
+        # episode 1's file also holds episode 2
+        episodes[0]["episodeFileId"] = 2
+    return episodes
+
+
+def _patch_delete_side_effects(monkeypatch, candidate_id):
+    monkeypatch.setattr(
+        cleanup, "read_pressure_disk", AsyncMock(return_value=_disk(640))
+    )
+    monkeypatch.setattr(
+        cleanup,
+        "_select_auto_delete_eligible_candidate_ids",
+        AsyncMock(return_value=([candidate_id], 0, 0)),
+    )
+    monkeypatch.setattr(cleanup, "_reconcile_media_server_after_delete", AsyncMock())
+    monkeypatch.setattr(cleanup, "_best_effort_sonarr_refresh", AsyncMock())
+    monkeypatch.setattr(cleanup, "_dispatch_reclaim_event", AsyncMock())
+
+
+def test_season_pressure_deletes_only_that_seasons_files(monkeypatch, policy):
+    async def run():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        client = AsyncMock(spec=SonarrClient)
+        monkeypatch.setattr(storage_pressure, "_arr_clients", lambda _: {2: client})
+        monkeypatch.setattr(
+            cleanup.service_manager, "sonarr_clients", lambda: {2: client}
+        )
+        monkeypatch.setattr(cleanup.service_manager, "get_sonarr", lambda _: client)
+        selected = _sonarr_policy(policy)
+        records = _season_records()
+        client.get_episode_files.side_effect = lambda *_a, **_k: list(records)
+        client.get_episodes.side_effect = lambda *_a, **_k: _sonarr_episodes(records)
+        # S02 keeps its file, so the series must stay in Sonarr
+        client.get_series.return_value = SimpleNamespace(
+            seasons=[SimpleNamespace(statistics={"episodeFileCount": 1})]
+        )
+
+        async def remove_file(file_id, *, before_delete):
+            await before_delete()
+            records[:] = [record for record in records if record["id"] != file_id]
+
+        client.delete_episode_file.side_effect = remove_file
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            db = async_sessionmaker(engine, expire_on_commit=False)
+            monkeypatch.setattr(cleanup, "async_db", db)
+            async with db() as session:
+                rule, candidate = await _seed_two_seasons(
+                    session, records, target_scope="season"
+                )
+                target = await plan_pressure_target(
+                    session, candidate, selected, _disk(640), None, []
+                )
+            assert storage_pressure.supported_pressure_rule(rule)
+            assert target is not None
+            assert [file.id for file in target.files] == [1, 2]
+            assert target.preview()["scope"] == "season"
+            assert target.preview()["title"] == "Series S01"
+            assert target.imported_at.day == 9
+
+            _patch_delete_side_effects(monkeypatch, candidate.id)
+            dispatch = cleanup._PressureDispatch(
+                selected,
+                _disk(640),
+                target,
+                {rule.id: pressure_rule_revision(rule)},
+            )
+            assert await cleanup._delete_verified_pressure_target(
+                dispatch, [candidate.id], "system:test"
+            ) == (1, 0)
+            assert [
+                request.args for request in client.delete_episode_file.await_args_list
+            ] == [(1,), (2,)]
+            assert [record["id"] for record in records] == [3]
+            client.update_season_monitoring.assert_awaited_once_with(
+                8, 1, monitored=False
+            )
+            client.delete_season_files.assert_not_awaited()
+            client.delete_series.assert_not_awaited()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_episode_pressure_deletes_one_unshared_file(monkeypatch, policy, shared):
+    async def run():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        client = AsyncMock(spec=SonarrClient)
+        monkeypatch.setattr(storage_pressure, "_arr_clients", lambda _: {2: client})
+        monkeypatch.setattr(
+            cleanup.service_manager, "sonarr_clients", lambda: {2: client}
+        )
+        monkeypatch.setattr(cleanup.service_manager, "get_sonarr", lambda _: client)
+        selected = _sonarr_policy(policy)
+        records = _season_records()
+        client.get_episode_files.side_effect = lambda *_a, **_k: list(records)
+        client.get_episodes.side_effect = lambda *_a, **_k: _sonarr_episodes(
+            records, shared=shared
+        )
+        client.get_series.return_value = SimpleNamespace(
+            seasons=[SimpleNamespace(statistics={"episodeFileCount": 1})]
+        )
+
+        async def remove_file(file_id, *, before_delete):
+            await before_delete()
+            records[:] = [record for record in records if record["id"] != file_id]
+
+        client.delete_episode_file.side_effect = remove_file
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            db = async_sessionmaker(engine, expire_on_commit=False)
+            monkeypatch.setattr(cleanup, "async_db", db)
+            async with db() as session:
+                rule, candidate = await _seed_two_seasons(
+                    session, records, target_scope="episode"
+                )
+                if shared:
+                    with pytest.raises(PressureUnavailable, match="other episodes"):
+                        await plan_pressure_target(
+                            session, candidate, selected, _disk(640), None, []
+                        )
+                    return
+                target = await plan_pressure_target(
+                    session, candidate, selected, _disk(640), None, []
+                )
+            assert target is not None
+            assert [file.id for file in target.files] == [2]
+            assert target.preview()["scope"] == "episode"
+            assert target.preview()["title"] == "Series S01E02"
+
+            _patch_delete_side_effects(monkeypatch, candidate.id)
+            dispatch = cleanup._PressureDispatch(
+                selected,
+                _disk(640),
+                target,
+                {rule.id: pressure_rule_revision(rule)},
+            )
+            assert await cleanup._delete_verified_pressure_target(
+                dispatch, [candidate.id], "system:test"
+            ) == (1, 0)
+            assert [
+                request.args for request in client.delete_episode_file.await_args_list
+            ] == [(2,)]
+            client.unmonitor_episode.assert_awaited_once_with(102)
+            client.delete_series.assert_not_awaited()
         finally:
             await engine.dispose()
 

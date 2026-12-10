@@ -4,6 +4,7 @@
 class Service(StrEnum):
     SONARR = auto()
     RADARR = auto()
+    SCRYER = auto()
     JELLYFIN = auto()
     EMBY = auto()
     PLEX = auto()

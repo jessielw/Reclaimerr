@@ -11,7 +11,7 @@
     type RuleDraft,
     type RulePreset,
   } from "$lib/types/shared";
-  import { createPresetDraft } from "./rule-presets.js";
+  import { createPresetDraft, MAX_FAVORITER_GROUPS } from "./rule-presets.js";
 
   let {
     libraries,
@@ -29,8 +29,16 @@
   let selected = $state<RulePreset | null>(null);
   let libraryIds = $state<string[]>([]);
   let usernames = $state<string[]>([]);
-  let users = $state<{ username: string; display_name?: string | null }[]>([]);
+  let users = $state<
+    { username: string; display_name?: string | null; aliases?: string[] }[]
+  >([]);
   let usersError = $state("");
+  // loaded only when a preset needs them: the lookup can refresh the
+  // favorites snapshot from every media server
+  let favoriteUsers = $state<
+    { username: string; favorites_count: number }[] | null
+  >(null);
+  let favoriteUsersError = $state("");
   let availableServices = $state<string[]>([]);
   let servicesError = $state("");
   let targetScope =
@@ -51,12 +59,47 @@
     selected?.required_inputs.includes("playback.fully_watched_usernames") ??
       false,
   );
+  const needsFavoriteUsers = $derived(
+    selected?.required_inputs.includes("favorites.watched_by_each_user") ??
+      false,
+  );
+  // Names with playback recorded under them (or an alias of them). A favoriter
+  // missing here can never count as finished, so their favorites stay put.
+  const watchNames = $derived(
+    new Set(
+      users.flatMap((user) =>
+        [user.username, ...(user.aliases ?? [])].map((name) =>
+          name.trim().toLowerCase(),
+        ),
+      ),
+    ),
+  );
   const ready = $derived(
     selected !== null &&
       libraryIds.length > 0 &&
       missingServices.length === 0 &&
-      (!needsUsers || (usernames.length > 0 && !usersError)),
+      (!needsUsers || (usernames.length > 0 && !usersError)) &&
+      (!needsFavoriteUsers ||
+        (usernames.length > 0 &&
+          usernames.length <= MAX_FAVORITER_GROUPS &&
+          !favoriteUsersError)),
   );
+
+  async function loadFavoriteUsers() {
+    if (favoriteUsers !== null) return;
+    favoriteUsersError = "";
+    try {
+      favoriteUsers = (
+        await get_api<{ username: string; favorites_count: number }[]>(
+          "/api/settings/general/favorites-users",
+        )
+      ).filter((user) => user.favorites_count > 0);
+    } catch {
+      favoriteUsers = [];
+      favoriteUsersError =
+        "Could not load favorites users. Close this picker and try again.";
+    }
+  }
 
   function selectPreset(preset: RulePreset) {
     selected = preset;
@@ -64,6 +107,8 @@
     libraryIds = [];
     usernames = [];
     error = "";
+    if (preset.required_inputs.includes("favorites.watched_by_each_user"))
+      void loadFavoriteUsers();
   }
 
   function openDraft() {
@@ -74,6 +119,7 @@
         usernames,
         libraries,
         users,
+        favoriteUsers: favoriteUsers ?? [],
         targetScope,
         availableServices,
       });
@@ -249,6 +295,66 @@
                         }}
                       />
                       {user.display_name ?? user.username}
+                    </label>
+                  {/each}
+                </div>
+              {/if}
+            </fieldset>
+          {/if}
+          {#if needsFavoriteUsers}
+            <fieldset class="space-y-2">
+              <legend class="mb-2 font-medium">
+                Users whose favorites count (required, up to {MAX_FAVORITER_GROUPS})
+              </legend>
+              <p class="text-sm text-muted-foreground">
+                Each chosen user who favorited an item must finish it before it
+                matches. Favorites from users you leave out are not checked, so
+                choose everyone whose favorites should hold media.
+              </p>
+              {#if favoriteUsersError}
+                <Notice type="error" title="Users unavailable">
+                  {favoriteUsersError}
+                </Notice>
+              {:else if favoriteUsers === null}
+                <div class="flex justify-center p-2">
+                  <Spinner class="size-5" />
+                </div>
+              {:else if favoriteUsers.length === 0}
+                <Notice type="warning" title="Favorites needed">
+                  No users have imported favorites or watchlists. Sync favorites
+                  first.
+                </Notice>
+              {:else}
+                <div class="max-h-40 overflow-y-auto space-y-2">
+                  {#each favoriteUsers as user (user.username)}
+                    <label class="flex items-center gap-2 text-sm">
+                      <Checkbox
+                        checked={usernames.includes(user.username)}
+                        disabled={!usernames.includes(user.username) &&
+                          usernames.length >= MAX_FAVORITER_GROUPS}
+                        onCheckedChange={(checked) => {
+                          usernames = checked
+                            ? [...usernames, user.username]
+                            : usernames.filter(
+                                (name) => name !== user.username,
+                              );
+                        }}
+                      />
+                      {user.username}
+                      <span class="text-muted-foreground">
+                        ({user.favorites_count} favorite{user.favorites_count ===
+                        1
+                          ? ""
+                          : "s"})
+                      </span>
+                      {#if !usersError && !watchNames.has(user.username
+                            .trim()
+                            .toLowerCase())}
+                        <span class="text-xs text-amber-500">
+                          no watch data under this name, so their favorites
+                          never match
+                        </span>
+                      {/if}
                     </label>
                   {/each}
                 </div>

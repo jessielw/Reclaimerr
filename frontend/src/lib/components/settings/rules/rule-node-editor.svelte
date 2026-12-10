@@ -723,6 +723,20 @@
       defaultOperator: "is_true",
     },
     {
+      value: "season.is_oldest_season",
+      label: "Is oldest available season",
+      kind: "boolean",
+      operators: booleanOperators,
+      defaultOperator: "is_true",
+    },
+    {
+      value: "season.days_since_watched_this_or_earlier",
+      label: "Days since watched in this or earlier seasons",
+      kind: "number",
+      operators: numericOperators,
+      defaultOperator: "less_than",
+    },
+    {
       value: "season.seasons_from_latest",
       label: "Seasons from latest",
       kind: "number",
@@ -1171,6 +1185,41 @@
       defaultOperator: "is_true",
     },
     {
+      value: "sonarr.season_has_finale",
+      label: "Season has finale",
+      kind: "boolean",
+      operators: booleanOperators,
+      defaultOperator: "is_true",
+    },
+    {
+      value: "sonarr.season_has_unaired_episodes",
+      label: "Season has unaired episodes",
+      kind: "boolean",
+      operators: booleanOperators,
+      defaultOperator: "is_true",
+    },
+    {
+      value: "sonarr.season_finished_airing",
+      label: "Season finished airing",
+      kind: "boolean",
+      operators: booleanOperators,
+      defaultOperator: "is_true",
+    },
+    {
+      value: "sonarr.days_since_season_finale",
+      label: "Days since season finale aired",
+      kind: "number",
+      operators: numericOperators,
+      defaultOperator: "greater_than",
+    },
+    {
+      value: "sonarr.days_since_season_last_aired",
+      label: "Days since season's last episode aired",
+      kind: "number",
+      operators: numericOperators,
+      defaultOperator: "greater_than",
+    },
+    {
       value: "seerr.requested",
       label: "Seerr requested",
       kind: "boolean",
@@ -1515,7 +1564,9 @@
       "season.episode_count",
       "season.fully_watched",
       "season.is_latest_season",
+      "season.is_oldest_season",
       "season.season_number",
+      "season.days_since_watched_this_or_earlier",
       "season.seasons_from_latest",
       "season.position_by_air_date",
       "season.watched_percent",
@@ -1534,6 +1585,11 @@
       "series.library_season_count",
       "series.tmdb_season_count",
       "sonarr.series_status",
+      "sonarr.season_has_finale",
+      "sonarr.season_has_unaired_episodes",
+      "sonarr.season_finished_airing",
+      "sonarr.days_since_season_finale",
+      "sonarr.days_since_season_last_aired",
       "subtitle.languages",
       "tmdb.days_since_first_air_date",
       "tmdb.days_since_last_air_date",
@@ -1604,7 +1660,9 @@
       "season.episode_count",
       "season.fully_watched",
       "season.is_latest_season",
+      "season.is_oldest_season",
       "season.season_number",
+      "season.days_since_watched_this_or_earlier",
       "season.seasons_from_latest",
       "season.position_by_air_date",
       "season.watched_percent",
@@ -1622,6 +1680,11 @@
       "series.library_season_count",
       "series.tmdb_season_count",
       "sonarr.series_status",
+      "sonarr.season_has_finale",
+      "sonarr.season_has_unaired_episodes",
+      "sonarr.season_finished_airing",
+      "sonarr.days_since_season_finale",
+      "sonarr.days_since_season_last_aired",
       "tmdb.days_since_first_air_date",
       "tmdb.days_since_last_air_date",
       "tmdb.first_air_date",
@@ -1879,6 +1942,10 @@
   ]);
   const isPlaybackUserListInput = (c: RuleCondition) =>
     PLAYBACK_USER_LIST_FIELDS.has(c.field) && listOperators.has(c.operator);
+  // Favorite names come from the media servers, not playback history, so this
+  // field gets the same picker pointed at a different user list.
+  const isFavoritesUserListInput = (c: RuleCondition) =>
+    c.field === "favorites.usernames" && listOperators.has(c.operator);
   const valuePlaceholder = (c: RuleCondition) => {
     if (
       c.operator === "matches_any_regex" ||
@@ -2654,7 +2721,7 @@
                 <span class="hidden md:inline">Pick Users</span>
               </Button>
             {/if}
-            {#if isPlaybackUserListInput(node)}
+            {#if isPlaybackUserListInput(node) || isFavoritesUserListInput(node)}
               <Button
                 size="sm"
                 variant="secondary"
@@ -2807,9 +2874,10 @@
     />
   {/if}
 
-  {#if isPlaybackUserListInput(node)}
+  {#if isPlaybackUserListInput(node) || isFavoritesUserListInput(node)}
     <PlaybackUserPicker
       bind:open={playbackUserPickerOpen}
+      source={isFavoritesUserListInput(node) ? "favorites" : "playback"}
       initialSelectedUsernames={normalizeValueList(node.value)}
       onApply={(usernames) => applyPlaybackUsernames(node, usernames)}
     />

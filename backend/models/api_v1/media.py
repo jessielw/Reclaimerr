@@ -55,3 +55,20 @@ class MovieResponse(MediaResponse):
 
 class MovieListResponse(MediaPage):
     items: list[MovieResponse]
+
+
+class SeriesCopyResponse(BaseModel):
+    """One Sonarr instance holding the series; a copy can be scheduled on its own."""
+
+    arr_config_id: int
+    name: str
+    path: str | None
+    arr_series_id: int
+
+
+class SeriesResponse(MediaResponse):
+    copies: list[SeriesCopyResponse] = Field(default_factory=list)
+
+
+class SeriesListResponse(MediaPage):
+    items: list[SeriesResponse]

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
+import niquests
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -253,6 +254,48 @@ async def test_post_anilist_batch_raises_clear_error_after_exhausting_403_retrie
                 session=session,  # type: ignore[arg-type]
                 anilist_ids=[123],
             )
+
+
+class _DeadIdResponse:
+    def __init__(self, status_code: int, data: dict | None = None) -> None:
+        self.status_code = status_code
+        self._data = data or {}
+        self.headers: dict = {}
+
+    def json(self) -> dict:
+        return {"data": self._data}
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise niquests.exceptions.HTTPError("404", response=self)  # type: ignore[arg-type]
+
+
+class _DeadIdSession:
+    """404s any query that contains the dead id, like AniList does."""
+
+    def __init__(self, dead_id: int) -> None:
+        self._dead = f"Media(id: {dead_id},"
+
+    async def post(self, url, *, json, **kwargs) -> _DeadIdResponse:
+        query = json["query"]
+        if self._dead in query:
+            return _DeadIdResponse(404)
+        ids = [int(part.split(",")[0]) for part in query.split("Media(id: ")[1:]]
+        return _DeadIdResponse(
+            200, {f"m{i}": {"id": media_id} for i, media_id in enumerate(ids)}
+        )
+
+
+@pytest.mark.anyio
+async def test_fetch_anilist_metadata_skips_dead_id_and_keeps_rest() -> None:
+    ids = list(range(1, 8))
+    with patch.object(anilist_tasks.asyncio, "sleep", new=AsyncMock()):
+        results = await anilist_tasks._fetch_anilist_metadata(
+            session=_DeadIdSession(dead_id=4),  # type: ignore[arg-type]
+            anilist_ids=ids,
+        )
+
+    assert sorted(results) == [1, 2, 3, 5, 6, 7]
 
 
 @pytest.mark.anyio

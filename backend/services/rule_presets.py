@@ -7,6 +7,14 @@ from pydantic import BaseModel, Field
 from backend.enums import MediaType
 from backend.models.cleanup import CleanupRuleCreate
 
+PresetInput = Literal[
+    "library.id",
+    "playback.fully_watched_usernames",
+    # The editor appends one "didn't favorite it OR finished it" group per chosen
+    # favoriting user, so the catalog template carries no per-user groups.
+    "favorites.watched_by_each_user",
+]
+
 
 class RulePreset(BaseModel):
     id: str
@@ -16,7 +24,7 @@ class RulePreset(BaseModel):
     prerequisites: list[str]
     required_services: list[Literal["sonarr", "seerr"]] = Field(default_factory=list)
     target_scopes: list[str]
-    required_inputs: list[Literal["library.id", "playback.fully_watched_usernames"]]
+    required_inputs: list[PresetInput]
     rule: CleanupRuleCreate
 
 
@@ -33,10 +41,16 @@ def _preset(
     *,
     prerequisites: list[str],
     users: bool = False,
+    favorite_users: bool = False,
     outcome: Literal["candidate", "protect", "match"] = "candidate",
     required_services: list[Literal["sonarr", "seerr"]] | None = None,
     target_scopes: list[str] | None = None,
 ) -> RulePreset:
+    required_inputs: list[PresetInput] = ["library.id"]
+    if users:
+        required_inputs.append("playback.fully_watched_usernames")
+    if favorite_users:
+        required_inputs.append("favorites.watched_by_each_user")
     return RulePreset(
         id=id,
         title=title,
@@ -44,11 +58,7 @@ def _preset(
         prerequisites=prerequisites,
         required_services=required_services or [],
         target_scopes=target_scopes or [scope],
-        required_inputs=(
-            ["library.id", "playback.fully_watched_usernames"]
-            if users
-            else ["library.id"]
-        ),
+        required_inputs=required_inputs,
         rule=CleanupRuleCreate(
             name=title,
             description=description,
@@ -226,6 +236,24 @@ def rule_presets() -> list[RulePreset]:
             prerequisites=[
                 "Sync Jellyfin/Emby favorites or linked Plex users' watchlists.",
                 "Choose movies or shows. Save a separate rule for each type if you want both protected.",
+            ],
+        ),
+        _preset(
+            "favorites-watched-by-everyone",
+            "Favorites watched by everyone who favorited them",
+            "Movies or whole shows favorited or watchlisted by at least one "
+            "selected user, where every selected user who favorited it has fully "
+            "watched it. Users who did not favorite an item are ignored for it. "
+            "Unknown favorites or completion do not match.",
+            "movie_version",
+            [_condition("favorites.usernames", "exists")],
+            favorite_users=True,
+            target_scopes=["movie_version", "series"],
+            prerequisites=[
+                "Turn off Settings → General → Ignore User Favorites, or leave these users out of it. "
+                "It removes favorites before any rule runs, so this rule could never match them.",
+                "Sync favorites/watchlists and per-user watch state. A user whose watches are "
+                "recorded under a different name never counts as finished, so their favorites stay.",
             ],
         ),
         _preset(

@@ -13,6 +13,7 @@ from backend.services.external_ratings import MDBListClient, OMDbClient
 from backend.services.jellyfin import JellyfinService
 from backend.services.plex import PlexService
 from backend.services.radarr import RadarrClient
+from backend.services.scryer import ScryerClient
 from backend.services.seerr import SeerrClient
 from backend.services.sonarr import SonarrClient
 from backend.services.tautulli import TautulliClient
@@ -56,6 +57,7 @@ class ServiceManager:
         self._seerr_clients: dict[int, SeerrClient] = {}
         self._tautulli: TautulliClient | None = None
         self._tracearr: TracearrClient | None = None
+        self._scryer: ScryerClient | None = None
 
         LOG.info("ServiceManager initialized")
 
@@ -242,6 +244,7 @@ class ServiceManager:
             "seerr": self.has_seerr,
             "tautulli": self._tautulli is not None,
             "tracearr": self._tracearr is not None,
+            "scryer": self._scryer is not None,
         }
 
     async def test_service(
@@ -265,6 +268,9 @@ class ServiceManager:
                 return await TautulliClient.test_service(url, api_key), ""
             elif service_type is Service.TRACEARR:
                 return await TracearrClient.test_service(url, api_key), ""
+            elif service_type is Service.SCRYER:
+                health = await ScryerClient(url, api_key).health()
+                return health.ok, health.detail or ""
             elif service_type is Service.MDBLIST:
                 return await MDBListClient.test_service(url, api_key), ""
             elif service_type is Service.OMDB:
@@ -299,6 +305,7 @@ class ServiceManager:
         | SeerrClient
         | TautulliClient
         | TracearrClient
+        | ScryerClient
         | None
     ):
         """Return the requested service instance."""
@@ -318,6 +325,8 @@ class ServiceManager:
             return self._tautulli
         elif service_type is Service.TRACEARR:
             return self._tracearr
+        elif service_type is Service.SCRYER:
+            return self._scryer
         return None
 
     async def initialize_jellyfin(
@@ -521,6 +530,19 @@ class ServiceManager:
             LOG.error(f"Failed to initialize Tracearr service: {e}")
             return None
 
+    async def initialize_scryer(
+        self, base_url: str, api_key: str
+    ) -> ScryerClient | None:
+        client = ScryerClient(base_url, api_key)
+        health = await client.health()
+        if not health:
+            self._scryer = None
+            LOG.error(f"Scryer service health check failed: {health.detail}")
+            return None
+        self._scryer = client
+        LOG.info("Scryer read-only connection initialized")
+        return client
+
     async def clear_jellyfin(self, config_id: int | None = None) -> None:
         """Clear Jellyfin service(s) (call before reinitializing).
 
@@ -676,6 +698,9 @@ class ServiceManager:
             LOG.info("Tracearr service cleared")
         self._tracearr = None
 
+    def clear_scryer(self) -> None:
+        self._scryer = None
+
     async def clear_all(self) -> None:
         """Clear all clients (call before reinitializing from database)."""
         LOG.info("Clearing all clients")
@@ -687,6 +712,7 @@ class ServiceManager:
         await self.clear_seerr()
         await self.clear_tautulli()
         await self.clear_tracearr()
+        self.clear_scryer()
 
     def clear_transient_caches(self) -> None:
         """Clear large transient caches on long-lived service clients."""

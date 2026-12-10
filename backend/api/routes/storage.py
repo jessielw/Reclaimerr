@@ -122,8 +122,8 @@ async def _validate_storage_pressure_selection(
     ):
         raise HTTPException(
             422,
-            "Select automatic movie-version or whole-series Delete rules "
-            "with no disk-space conditions.",
+            "Select automatic movie-version, series, season, or episode Delete "
+            "rules with no disk-space conditions.",
         )
     libraries = set(
         (

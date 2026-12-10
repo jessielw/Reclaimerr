@@ -42,6 +42,7 @@
     type RequesterWatchExplain,
     type RulePreviewEntry,
     type RuleOutcome,
+    type GeneralSettings,
   } from "$lib/types/shared";
   import { formatFileSize } from "$lib/utils/formatters";
   import { guardUnsavedChanges } from "$lib/utils/unsaved-changes";
@@ -716,8 +717,41 @@
   };
   // --- preview helpers ----
 
+  // "Ignore User Favorites" removes favorited items before any rule runs, so
+  // favorite conditions in a cleanup rule silently never see them.
+  let favoritesIgnore = $state<{
+    allUsers: boolean;
+    usernames: string[];
+  } | null>(null);
+  const loadFavoritesIgnore = async () => {
+    try {
+      const settings = await get_api<GeneralSettings>("/api/settings/general");
+      favoritesIgnore = settings.favorites_ignore_enabled
+        ? {
+            allUsers: settings.favorites_protect_all_users,
+            usernames: settings.favorites_usernames ?? [],
+          }
+        : null;
+    } catch {
+      // only feeds an advisory notice; the rule editor works without it
+      favoritesIgnore = null;
+    }
+  };
+  const usesFavoritesField = (node: RuleNode): boolean =>
+    node.enabled !== false &&
+    (node.type === "group"
+      ? node.children.some(usesFavoritesField)
+      : node.field.startsWith("favorites."));
+  const showFavoritesIgnoreWarning = $derived(
+    favoritesIgnore !== null &&
+      outcome !== "protect" &&
+      (favoritesIgnore.allUsers || favoritesIgnore.usernames.length > 0) &&
+      usesFavoritesField(definition.root),
+  );
+
   onMount(() => {
     loadArrInstances();
+    loadFavoritesIgnore();
     return guardUnsavedChanges(() => hasUnsavedChanges, confirmDiscard);
   });
 </script>
@@ -945,6 +979,24 @@
         </p>
       {/if}
     </div>
+    {#if showFavoritesIgnoreWarning && favoritesIgnore}
+      <Notice type="warning" title="Ignore User Favorites is on">
+        {#if favoritesIgnore.allUsers}
+          Items any user favorited or watchlisted are removed before rules run,
+          so this rule's favorite conditions can't match them.
+        {:else}
+          Items favorited or watchlisted by {favoritesIgnore.usernames.join(
+            ", ",
+          )} are removed before rules run, so this rule's favorite conditions can't
+          match them.
+        {/if}
+        Change this under
+        <strong>Settings → General → Ignore User Favorites</strong>. Turning it
+        off lets every rule match favorites, so add
+        <strong>Favorite/watchlist users does not exist</strong> to rules that should
+        keep skipping them.
+      </Notice>
+    {/if}
     <div class="rounded-lg border border-border/60 bg-muted/20 p-2 md:p-5">
       <RuleNodeEditor
         node={definition.root}

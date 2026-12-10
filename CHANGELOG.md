@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.24] - 2026-12-10
+
+### Added
+
+- Support for Scryer.
+- `GET /api/v1/series` and `/api/v1/series/{id}` list each series' Sonarr `copies`, and `POST /api/v1/scheduled-deletions` accepts `arr_config_ids` to schedule a series, season, or episode on just those instances' copies (for example UHD but not HD). Scheduled entries and `GET /api/v1/leaving-soon` report the limit. A limited deletion verifies each named instance before touching any, never falls back to another instance or a media server delete, and keeps the library records while another copy remains.
+- Season and episode rules have per-season air conditions from Sonarr: **Season has finale**, **Season has unaired episodes**, **Season finished airing**, **Days since season finale aired**, and **Days since season's last episode aired**. They describe the target's own season, not just the latest one, so a rule can protect a season until it finishes and give viewers a grace period after its finale. An episode without an air date counts as unaired. When Sonarr cannot return a series' episodes, protect rules that use these fields keep their existing protections. (#575)
+- **Is oldest available season** matches the lowest-numbered regular season still in the library (specials excluded), for deleting seasons in order without leaving gaps. (#575)
+- **Days since watched in this or earlier seasons** gives season and episode rules the latest watch across the target's season and every earlier regular season, from any user or media server. One protect rule such as `< 90` keeps the season being watched and every later season, while older seasons stay eligible. It is missing when none of those seasons has been watched. (#575)
+- Disk-pressure cleanup accepts season and episode Delete rules. A season target unmonitors the season and deletes only that season's Sonarr files, one at a time with the same checks as whole series; the series stays in Sonarr while other seasons have files. An episode target unmonitors the episode, deletes its one file, and is skipped when that file also holds other episodes. Both need a single Sonarr entry and matching media-server and Sonarr inventories. (#575)
+- **Favorite/watchlist users** conditions have a **Pick Users** button that lists media-server users with their favorite counts, so names no longer have to be typed. A mistyped name in a **matches none** condition matched every item. (#577)
+- The rule editor warns when a cleanup rule uses favorite conditions while **Settings → General → Ignore User Favorites** is on. That setting removes favorited items before rules run, so those conditions could never match them and the rule previewed zero matches without saying why. (#577)
+- The **Favorites watched by everyone who favorited them** preset matches movies or whole shows once every chosen user who favorited or watchlisted the item has fully watched it. It builds one "didn't favorite it, or finished it" group per user (up to 9), so a household no longer needs a rule for every combination of users. Users with no watch data under their favorites name are flagged, since their favorites can never match. (#577)
+
+### Changed
+
+- Sonarr season file deletes and copy-limited episode file deletes now share one bulk-delete path, so both get the same playback guard and error handling. The copy-deletion symlink tests skip on systems that cannot create symlinks (Windows without Developer Mode).
+
+### Fixed
+
+- The AniList ratings refresh no longer fails every run when one AniList ID has been deleted. AniList answers a whole batch with HTTP 404 in that case, so the batch is now split until the dead ID is isolated and skipped with a warning, and the rest still refresh. (#576)
+
 ## [0.6.23] - 2026-12-02
 
 ### Added

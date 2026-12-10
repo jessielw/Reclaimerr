@@ -83,7 +83,10 @@ async def run_scheduled_deletion(
                 db, schedule.target, approved_request=delete_request_id is not None
             )
             candidate.delete_request_id = delete_request_id
-            candidate.matched_criteria = {"scheduled_deletion_id": schedule.id}
+            candidate.matched_criteria = {
+                **(candidate.matched_criteria or {}),
+                "scheduled_deletion_id": schedule.id,
+            }
             blockers = await candidate_deletion_blockers(db, candidate)
             if blockers:
                 raise HTTPException(409, "Deletion blocked: " + ", ".join(blockers))

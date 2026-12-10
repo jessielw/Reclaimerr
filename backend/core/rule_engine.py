@@ -5,6 +5,7 @@ import re
 import shutil
 from collections.abc import Iterable, Iterator, Mapping
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Final, TypeAlias, cast
 
@@ -50,10 +51,26 @@ RULE_OUTCOME_PROTECT = "protect"
 # evaluated only when asked for through the API; never creates candidates or
 # protections, so scans skip these rules entirely
 RULE_OUTCOME_MATCH = "match"
+# Air state of the target's own season, read from Sonarr's episode list for
+# the whole series. Unlike the latest_season_* fields these describe whichever
+# season the season or episode target belongs to.
+SONARR_SEASON_HAS_FINALE_FIELD = "sonarr.season_has_finale"
+SONARR_SEASON_HAS_UNAIRED_FIELD = "sonarr.season_has_unaired_episodes"
+SONARR_SEASON_FINISHED_AIRING_FIELD = "sonarr.season_finished_airing"
+SONARR_SEASON_DAYS_SINCE_FINALE_FIELD = "sonarr.days_since_season_finale"
+SONARR_SEASON_DAYS_SINCE_LAST_AIRED_FIELD = "sonarr.days_since_season_last_aired"
+SONARR_SEASON_RULE_FIELDS = {
+    SONARR_SEASON_HAS_FINALE_FIELD,
+    SONARR_SEASON_HAS_UNAIRED_FIELD,
+    SONARR_SEASON_FINISHED_AIRING_FIELD,
+    SONARR_SEASON_DAYS_SINCE_FINALE_FIELD,
+    SONARR_SEASON_DAYS_SINCE_LAST_AIRED_FIELD,
+}
 SONARR_RULE_FIELDS = {
     "sonarr.series_status",
     "sonarr.latest_season_has_unaired_episodes",
     "sonarr.latest_season_has_finale",
+    *SONARR_SEASON_RULE_FIELDS,
 }
 ARR_ID_RULE_FIELDS = {"arr.movie_ids", "arr.series_ids"}
 FAVORITES_RULE_FIELDS = {
@@ -188,6 +205,8 @@ FIELD_LABELS: dict[str, str] = {
     "season.partial_viewer_usernames": "Partial viewers in this or earlier seasons",
     "season.is_latest_season": "Is latest season",
     "season.seasons_from_latest": "Seasons from latest",
+    "season.is_oldest_season": "Is oldest available season",
+    "season.days_since_watched_this_or_earlier": "Days since watched in this or earlier seasons",
     "episode.number": "Episode number",
     "episode.season_number": "Episode season number",
     "episode.air_date": "Episode air date",
@@ -260,6 +279,11 @@ FIELD_LABELS: dict[str, str] = {
     "arr.monitored": "Arr monitored",
     "sonarr.latest_season_has_unaired_episodes": "Latest season has unaired episodes",
     "sonarr.latest_season_has_finale": "Latest season has finale",
+    "sonarr.season_has_finale": "Season has finale",
+    "sonarr.season_has_unaired_episodes": "Season has unaired episodes",
+    "sonarr.season_finished_airing": "Season finished airing",
+    "sonarr.days_since_season_finale": "Days since season finale aired",
+    "sonarr.days_since_season_last_aired": "Days since season's last episode aired",
     "sonarr.series_status": "Sonarr series status",
     "seerr.requested": "Seerr requested",
     "seerr.requested_by_user_ids": "Seerr requester IDs",
@@ -392,6 +416,9 @@ NUMERIC_FIELDS = {
     "season.episode_count",
     "season.watched_percent",
     "season.seasons_from_latest",
+    "season.days_since_watched_this_or_earlier",
+    "sonarr.days_since_season_finale",
+    "sonarr.days_since_season_last_aired",
     "episode.number",
     "episode.season_number",
     "episode.days_since_air_date",
@@ -542,6 +569,7 @@ BOOLEAN_FIELDS = {
     "subtitle.has_forced",
     "season.fully_watched",
     "season.is_latest_season",
+    "season.is_oldest_season",
     "series.fully_watched",
     "watch.never_watched",
     "favorites.exists",
@@ -549,6 +577,9 @@ BOOLEAN_FIELDS = {
     "arr.monitored",
     "sonarr.latest_season_has_unaired_episodes",
     "sonarr.latest_season_has_finale",
+    "sonarr.season_has_finale",
+    "sonarr.season_has_unaired_episodes",
+    "sonarr.season_finished_airing",
     "seerr.requested",
     "seerr.requester_has_watched",
     "seerr.requester_watched_after_request",
@@ -888,7 +919,9 @@ TARGET_SCOPE_ALLOWED_FIELDS: dict[str, set[str]] = {
         "season.episode_count",
         "season.fully_watched",
         "season.is_latest_season",
+        "season.is_oldest_season",
         "season.season_number",
+        "season.days_since_watched_this_or_earlier",
         "season.seasons_from_latest",
         "season.position_by_air_date",
         "season.watched_percent",
@@ -905,6 +938,7 @@ TARGET_SCOPE_ALLOWED_FIELDS: dict[str, set[str]] = {
         "rottentomatoes.tomato_vote_count",
         "series.status",
         "sonarr.series_status",
+        *SONARR_SEASON_RULE_FIELDS,
         "series.library_season_count",
         "series.tmdb_season_count",
         "subtitle.languages",
@@ -978,7 +1012,9 @@ TARGET_SCOPE_ALLOWED_FIELDS: dict[str, set[str]] = {
         "season.episode_count",
         "season.fully_watched",
         "season.is_latest_season",
+        "season.is_oldest_season",
         "season.season_number",
+        "season.days_since_watched_this_or_earlier",
         "season.seasons_from_latest",
         "season.watched_percent",
         "seerr.requested",
@@ -993,6 +1029,7 @@ TARGET_SCOPE_ALLOWED_FIELDS: dict[str, set[str]] = {
         "rottentomatoes.tomato_vote_count",
         "series.status",
         "sonarr.series_status",
+        *SONARR_SEASON_RULE_FIELDS,
         "series.library_season_count",
         "series.tmdb_season_count",
         "tmdb.days_since_first_air_date",
@@ -1580,16 +1617,20 @@ class SonarrRuleDataResolver:
         "sonarr_rule_data_resolver", default=None
     )
 
-    __slots__ = ("_values_by_series_id",)
+    __slots__ = ("_values_by_series_id", "_season_air_states")
 
     def __init__(
         self,
         values_by_series_id: Mapping[int, Mapping[str, object]] | None = None,
+        season_air_states: Mapping[tuple[int, int], SonarrSeasonAirState] | None = None,
     ) -> None:
         self._values_by_series_id: dict[int, dict[str, object]] = {
             int(series_id): dict(values)
             for series_id, values in (values_by_series_id or {}).items()
         }
+        self._season_air_states: dict[tuple[int, int], SonarrSeasonAirState] = dict(
+            season_air_states or {}
+        )
 
     def activate(self) -> None:
         """Install this resolver for the current async context."""
@@ -1607,6 +1648,44 @@ class SonarrRuleDataResolver:
         return self._values_by_series_id.get(series_id, {}).get(
             field, RULE_VALUE_UNAVAILABLE
         )
+
+    def season_context(
+        self, series_id: int | None, season_number: int, now: datetime
+    ) -> dict[str, object]:
+        """Return the per-season Sonarr air fields for one season."""
+        state = (
+            self._season_air_states.get((series_id, season_number))
+            if series_id is not None
+            else None
+        )
+        if state is None:
+            return dict.fromkeys(SONARR_SEASON_RULE_FIELDS, RULE_VALUE_UNAVAILABLE)
+        return {
+            SONARR_SEASON_HAS_FINALE_FIELD: state.has_finale,
+            SONARR_SEASON_HAS_UNAIRED_FIELD: state.has_unaired_episodes,
+            SONARR_SEASON_FINISHED_AIRING_FIELD: state.finished_airing,
+            SONARR_SEASON_DAYS_SINCE_FINALE_FIELD: _days_between(
+                state.finale_aired_at, now
+            ),
+            SONARR_SEASON_DAYS_SINCE_LAST_AIRED_FIELD: _days_between(
+                state.last_aired_at, now
+            ),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SonarrSeasonAirState:
+    """Air state of one season, merged across the Sonarr instances holding it."""
+
+    has_finale: bool
+    has_unaired_episodes: bool
+    # the latest aired finale; None while the finale is still to come
+    finale_aired_at: datetime | None
+    last_aired_at: datetime | None
+
+    @property
+    def finished_airing(self) -> bool:
+        return self.finale_aired_at is not None and not self.has_unaired_episodes
 
 
 class PlaybackHistoryResolver:
@@ -3121,6 +3200,9 @@ def _build_context(
         else:
             seasons_from_latest = None
             is_latest_season = False
+        is_oldest_season = (
+            bool(non_special_nums) and season.season_number == non_special_nums[0]
+        )
         _disk = (
             _resolver.resolve(
                 season.path,
@@ -3190,6 +3272,13 @@ def _build_context(
             ),
             "season.is_latest_season": is_latest_season,
             "season.seasons_from_latest": seasons_from_latest,
+            "season.is_oldest_season": is_oldest_season,
+            "season.days_since_watched_this_or_earlier": _days_since_watched_this_or_earlier(
+                series, season.season_number, now
+            ),
+            **_sonarr_season_context(
+                _sonarr_resolver, series.id, season.season_number, now
+            ),
             "season.position_by_air_date": (
                 _rank_resolver.season_rank(season.id)
                 if _rank_resolver
@@ -3357,6 +3446,9 @@ def _build_context(
         else:
             seasons_from_latest_ep = None
             is_latest_season_ep = False
+        is_oldest_season_ep = (
+            bool(non_special_nums_ep) and season.season_number == non_special_nums_ep[0]
+        )
         _disk = (
             _resolver.resolve(
                 episode.path,
@@ -3434,6 +3526,13 @@ def _build_context(
             ),
             "season.is_latest_season": is_latest_season_ep,
             "season.seasons_from_latest": seasons_from_latest_ep,
+            "season.is_oldest_season": is_oldest_season_ep,
+            "season.days_since_watched_this_or_earlier": _days_since_watched_this_or_earlier(
+                series, season.season_number, now
+            ),
+            **_sonarr_season_context(
+                _sonarr_resolver, series.id, season.season_number, now
+            ),
             "season.position_by_air_date": (
                 _rank_resolver.season_rank(season.id)
                 if _rank_resolver
@@ -3882,6 +3981,17 @@ def _normalized_country_list(value: Any) -> list[str]:
     return sorted(_normalized_country_values(value))
 
 
+def _sonarr_season_context(
+    resolver: SonarrRuleDataResolver | None,
+    series_id: int | None,
+    season_number: int,
+    now: datetime,
+) -> dict[str, object]:
+    if resolver is None:
+        return dict.fromkeys(SONARR_SEASON_RULE_FIELDS, RULE_VALUE_UNAVAILABLE)
+    return resolver.season_context(series_id, season_number, now)
+
+
 def _library_season_count(series: Series) -> int:
     return sum(1 for season in (series.seasons or []) if season.season_number > 0)
 
@@ -3958,6 +4068,30 @@ def _effective_last_viewed(
     if last_viewed_at and added_at and added_at > last_viewed_at:
         return None
     return last_viewed_at
+
+
+def _days_since_watched_this_or_earlier(
+    series: Series, season_number: int, now: datetime
+) -> int | None:
+    """Return days since the latest watch in this or any earlier regular season.
+
+    Seasons are ordered by number and specials are ignored. Each season's watch
+    time is already merged across users and media servers, and one from before
+    the season's current copy was added does not count. None means none of
+    these seasons has been watched.
+    """
+    if season_number <= 0:
+        return None
+    latest = max(
+        (
+            last_viewed
+            for s in series.seasons or []
+            if 0 < s.season_number <= season_number
+            and (last_viewed := _effective_last_viewed(s.last_viewed_at, s.added_at))
+        ),
+        default=None,
+    )
+    return _days_between(latest, now)
 
 
 def _never_watched(

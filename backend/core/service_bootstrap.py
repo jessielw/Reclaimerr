@@ -176,6 +176,15 @@ async def load_enabled_services() -> None:
                     ),
                 )
             )
+        elif config.service_type is Service.SCRYER:
+            pending.append(
+                (
+                    "Scryer",
+                    partial(
+                        service_manager.initialize_scryer, config.base_url, api_key
+                    ),
+                )
+            )
 
     grouped: dict[str, list[Callable[[], Awaitable[Any]]]] = {}
     for service_name, initializer in pending:

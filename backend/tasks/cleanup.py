@@ -1,4 +1,5 @@
 import asyncio
+import os
 import shutil
 from collections import defaultdict
 from collections.abc import (
@@ -52,6 +53,10 @@ from backend.core.rule_actions import (
     ARR_ACTION_LIST_EXCLUSION,
     ARR_ACTION_MONITOR_NEW_SEASONS,
     ARR_ACTION_MONITOR_OR_EXCLUDE,
+    MANUAL_ARR_CONFIG_IDS,
+    MANUAL_ARR_FILE_INVENTORY,
+    MANUAL_ARR_FINISHED_IDS,
+    MANUAL_ARR_REMOVED_IDS,
     SEASON_FINALIZATION_ACTIONS,
     get_arr_service_config_ids,
 )
@@ -70,6 +75,7 @@ from backend.core.rule_engine import (
     RULE_VALUE_UNAVAILABLE,
     SEASON_PARTIAL_VIEWER_FIELDS,
     SONARR_RULE_FIELDS,
+    SONARR_SEASON_RULE_FIELDS,
     TAG_SUBSTRING_OPERATORS,
     TARGET_EPISODE,
     TARGET_MOVIE_VERSION,
@@ -87,6 +93,7 @@ from backend.core.rule_engine import (
     SeerrRequestResolver,
     SonarrRuleDataResolver,
     SonarrRuleValue,
+    SonarrSeasonAirState,
     WatchCompletionResolver,
     WatchUserAliasResolver,
     collect_rule_conditions,
@@ -134,6 +141,7 @@ from backend.database.models import (
     ReclaimCandidate,
     ReclaimHistory,
     ReclaimRule,
+    ScheduledDeletion,
     Season,
     Series,
     SeriesArrRef,
@@ -2706,6 +2714,51 @@ def _sonarr_episode_season_number(episode: Mapping[str, object]) -> int | None:
         return None
 
 
+def _sonarr_season_air_states(
+    episodes: Iterable[Mapping[str, object]],
+    now: datetime,
+) -> dict[int, SonarrSeasonAirState]:
+    """Summarize each season's air state from Sonarr episodes.
+
+    Episodes from every Sonarr instance holding the series are passed together,
+    so one instance still waiting on an episode keeps the season unfinished.
+    An episode without an air date is counted as unaired: Sonarr lists announced
+    episodes before they are scheduled.
+    """
+    by_season: dict[int, list[Mapping[str, object]]] = {}
+    for episode in episodes:
+        season_number = _sonarr_episode_season_number(episode)
+        if season_number is not None:
+            by_season.setdefault(season_number, []).append(episode)
+
+    states: dict[int, SonarrSeasonAirState] = {}
+    for season_number, season_episodes in by_season.items():
+        has_finale = False
+        has_unaired = False
+        aired_finales: list[datetime] = []
+        aired: list[datetime] = []
+        for episode in season_episodes:
+            air_date = _parse_sonarr_datetime(episode.get("airDateUtc"))
+            is_finale = str(episode.get("finaleType") or "").strip().lower() in {
+                "season",
+                "series",
+            }
+            has_finale = has_finale or is_finale
+            if air_date is None or air_date > now:
+                has_unaired = True
+                continue
+            aired.append(air_date)
+            if is_finale:
+                aired_finales.append(air_date)
+        states[season_number] = SonarrSeasonAirState(
+            has_finale=has_finale,
+            has_unaired_episodes=has_unaired,
+            finale_aired_at=max(aired_finales) if aired_finales else None,
+            last_aired_at=max(aired) if aired else None,
+        )
+    return states
+
+
 def _aggregate_sonarr_ref_field(
     states: Sequence[_SonarrRefRuleState],
     field: str,
@@ -2788,6 +2841,15 @@ async def _activate_sonarr_rule_data_for_rules(
         rule
         for rule in sonarr_rules
         if collect_rule_conditions(rule.definition, field=SONARR_STATUS_FIELD)
+    ]
+    season_air_rules = [
+        rule
+        for rule in sonarr_rules
+        if normalize_rule_target(rule) in {TARGET_SEASON, TARGET_EPISODE}
+        and any(
+            collect_rule_conditions(rule.definition, field=field)
+            for field in SONARR_SEASON_RULE_FIELDS
+        )
     ]
 
     query_options = [selectinload(Series.service_refs)]
@@ -2956,11 +3018,60 @@ async def _activate_sonarr_rule_data_for_rules(
         )
     )
 
+    season_air_states: dict[tuple[int, int], SonarrSeasonAirState] = {}
+    season_air_failed_series_ids: set[int] = set()
+
+    async def load_series_episodes(
+        series_id: int, state: _SonarrRefRuleState
+    ) -> list[dict[str, object]] | None:
+        client = clients.get(state.config_id)
+        if client is None:
+            return None
+        semaphore = semaphores.setdefault(
+            id(client), asyncio.Semaphore(SONARR_EPISODE_FETCH_CONCURRENCY)
+        )
+        try:
+            async with semaphore:
+                return await client.get_episodes(state.arr_series_id)
+        except Exception as exc:
+            errors.append(
+                f"config {state.config_id} series {state.arr_series_id} episodes: "
+                f"{summarize_error_message(str(exc))}"
+            )
+            return None
+
+    async def load_season_air_states(series_id: int) -> None:
+        states = states_by_series_id.get(series_id, [])
+        results = await asyncio.gather(
+            *(load_series_episodes(series_id, state) for state in states)
+        )
+        if not results or any(result is None for result in results):
+            season_air_failed_series_ids.add(series_id)
+            return
+        merged = _sonarr_season_air_states(
+            (episode for episodes in results if episodes for episode in episodes),
+            now,
+        )
+        for season_number, season_state in merged.items():
+            season_air_states[(series_id, season_number)] = season_state
+
+    if season_air_rules:
+        await asyncio.gather(
+            *(load_season_air_states(series_id) for series_id in states_by_series_id)
+        )
+
     final_values = _sonarr_values_by_series(series_ids, states_by_series_id)
-    SonarrRuleDataResolver(final_values).activate()
+    SonarrRuleDataResolver(final_values, season_air_states).activate()
 
     unavailable_series_ids: set[int] = set()
     preserve_protection_keys: set[SonarrProtectionPreserveKey] = set()
+    for series_id in season_air_failed_series_ids:
+        unavailable_series_ids.add(series_id)
+        for rule in season_air_rules:
+            if normalize_rule_outcome(rule) == RULE_OUTCOME_PROTECT and isinstance(
+                rule.id, int
+            ):
+                preserve_protection_keys.add((rule.id, series_id))
     for series_id, series in series_by_id.items():
         for rule in episode_state_rules:
             if (
@@ -8249,6 +8360,14 @@ def _candidate_arr_config_ids(
         if rule_id in rules and rule_id not in _ordinary_auto_delete_exclusions.get()
     ]
     if not matched_rules:
+        # A manual schedule can name the instances it is limited to.
+        manual = (candidate.matched_criteria or {}).get(MANUAL_ARR_CONFIG_IDS)
+        if isinstance(manual, list):
+            ids = {i for i in manual if isinstance(i, int)}
+            if not ids:
+                return None
+            # empty, not None, once every entry is gone: None means every instance
+            return ids - set(candidate.matched_criteria.get(MANUAL_ARR_REMOVED_IDS, []))
         return None
 
     selected: set[int] = set()
@@ -9208,6 +9327,83 @@ async def _delete_ordinary_cleanup_candidates() -> dict[str, int]:
         f"deferred={summary['deferred']}"
     )
     return summary
+
+
+async def _drop_season_record(db: AsyncSession, season: Season) -> None:
+    """Remove a season whose files are gone, with everything that points at it."""
+    await db.execute(
+        delete(ReclaimCandidate).where(ReclaimCandidate.season_id == season.id)
+    )
+    await db.execute(
+        delete(ProtectionRequest).where(
+            ProtectionRequest.season_id == season.id,
+            ProtectionRequest.status == ProtectionRequestStatus.PENDING,
+        )
+    )
+    await db.execute(
+        update(ProtectionRequest)
+        .where(
+            ProtectionRequest.season_id == season.id,
+            ProtectionRequest.status != ProtectionRequestStatus.PENDING,
+        )
+        .values(season_id=None, episode_id=None)
+    )
+    await db.execute(
+        delete(DeleteRequest).where(
+            DeleteRequest.season_id == season.id,
+            DeleteRequest.status == ProtectionRequestStatus.PENDING,
+        )
+    )
+    await db.execute(
+        update(DeleteRequest)
+        .where(
+            DeleteRequest.season_id == season.id,
+            DeleteRequest.status != ProtectionRequestStatus.PENDING,
+        )
+        .values(season_id=None, episode_id=None)
+    )
+    await db.execute(
+        delete(ProtectedMedia).where(ProtectedMedia.season_id == season.id)
+    )
+    await db.delete(season)
+    await db.flush()
+    await _soft_remove_series_if_empty(db, season.series_id)
+
+
+async def _drop_episode_record(db: AsyncSession, episode: Episode) -> None:
+    """Remove an episode whose file is gone, with everything that points at it."""
+    await db.execute(
+        delete(ProtectedMedia).where(ProtectedMedia.episode_id == episode.id)
+    )
+    await db.execute(
+        delete(ProtectionRequest).where(
+            ProtectionRequest.episode_id == episode.id,
+            ProtectionRequest.status == ProtectionRequestStatus.PENDING,
+        )
+    )
+    await db.execute(
+        update(ProtectionRequest)
+        .where(
+            ProtectionRequest.episode_id == episode.id,
+            ProtectionRequest.status != ProtectionRequestStatus.PENDING,
+        )
+        .values(episode_id=None)
+    )
+    await db.execute(
+        delete(DeleteRequest).where(
+            DeleteRequest.episode_id == episode.id,
+            DeleteRequest.status == ProtectionRequestStatus.PENDING,
+        )
+    )
+    await db.execute(
+        update(DeleteRequest)
+        .where(
+            DeleteRequest.episode_id == episode.id,
+            DeleteRequest.status != ProtectionRequestStatus.PENDING,
+        )
+        .values(episode_id=None)
+    )
+    await db.delete(episode)
 
 
 async def _mark_candidate_delete_failure(
@@ -12758,6 +12954,8 @@ async def _delete_series_candidates(
 async def _delete_season_candidates(
     restrict_to_ids: frozenset[int] | None = None,
     approved_by: str = "system",
+    *,
+    pressure_dispatch: _PressureDispatch | None = None,
 ) -> int:
     """Delete season-level candidates.  Tries Sonarr first; falls back to media server.
 
@@ -12878,6 +13076,8 @@ async def _delete_season_candidates(
             candidate, season_rules_by_id, default_arr_delete_behavior
         )
 
+        if pressure_dispatch is not None and cand_arr_action != "delete":
+            raise PressureUnavailable("Pressure cleanup only deletes files")
         finalize_season_action = cand_arr_action in SEASON_FINALIZATION_ACTIONS
         monitoring_attributes: dict[str, str] = {}
 
@@ -12927,6 +13127,8 @@ async def _delete_season_candidates(
         # copy's files (e.g. HD when UHD was targeted) would be the wrong copy.
         if proven_ref_ids:
             ordered_refs = [ref for ref in ordered_refs if ref.id in proven_ref_ids]
+        if pressure_dispatch is not None:
+            ordered_refs = _pressure_target_refs(ordered_refs, pressure_dispatch)
         last_sonarr_error: str | None = None
         # Tracks whether Sonarr positively confirmed there is nothing left to
         # remove. Any ref we could not ask, or that errored, voids the proof.
@@ -12946,6 +13148,8 @@ async def _delete_season_candidates(
             except PlaybackDeferred:
                 raise
             except Exception as e:
+                if pressure_dispatch is not None:
+                    raise
                 season_state_unverified = True
                 last_sonarr_error = describe_exception(e)
                 LOG.warning(
@@ -12975,6 +13179,9 @@ async def _delete_season_candidates(
                 continue
 
             try:
+                if pressure_dispatch is not None:
+                    # check before unmonitoring, not just before the first delete
+                    await _verify_pressure_dispatch(pressure_dispatch)
                 if finalize_season_action:
                     await ref_client.prepare_season_removal(
                         ref.arr_series_id, season_number
@@ -12986,9 +13193,11 @@ async def _delete_season_candidates(
                 LOG.debug(
                     f"Unmonitored '{series_obj.title}' S{season_number:02d} in Sonarr"
                 )
-            except PlaybackDeferred:
+            except (PlaybackDeferred, _PressureDispatchAborted):
                 raise
             except Exception as e:
+                if pressure_dispatch is not None:
+                    raise
                 season_state_unverified = True
                 last_sonarr_error = describe_exception(e)
                 LOG.warning(
@@ -13063,9 +13272,17 @@ async def _delete_season_candidates(
                     )
             if cand_arr_action != "unmonitor" or season_folder is None:
                 try:
-                    await ref_client.delete_season_files(
-                        ref.arr_series_id, season_number
-                    )
+                    if pressure_dispatch is not None:
+                        await _delete_pressure_episode_files(
+                            pressure_dispatch,
+                            ref_client,
+                            ref.service_config_id,
+                            ref.arr_series_id,
+                        )
+                    else:
+                        await ref_client.delete_season_files(
+                            ref.arr_series_id, season_number
+                        )
                     deleted_via_sonarr = True
                     LOG.info(
                         f"Deleted '{series_obj.title}' S{season_number:02d} "
@@ -13074,6 +13291,8 @@ async def _delete_season_candidates(
                 except PlaybackDeferred:
                     raise
                 except Exception as e:
+                    if pressure_dispatch is not None:
+                        raise
                     last_sonarr_error = describe_exception(e)
                     LOG.warning(
                         f"Sonarr file deletion failed for '{series_obj.title}' "
@@ -13083,6 +13302,11 @@ async def _delete_season_candidates(
             if deleted_via_sonarr or finalize_season_action:
                 # Once removal starts, never switch to a different physical copy.
                 break
+
+        if pressure_dispatch is not None and not deleted_via_sonarr:
+            raise PressureUnavailable(
+                last_sonarr_error or "Sonarr could not delete the season's files"
+            )
 
         # The files were already removed (an earlier run, or by hand) and the
         # media server still lists the season, so the scan re-flagged it. There
@@ -13324,47 +13548,7 @@ async def _delete_season_candidates(
                 if season_db and season_kept_by_other_copy:
                     season_db = None
                 if season_db:
-                    await db.execute(
-                        delete(ReclaimCandidate).where(
-                            ReclaimCandidate.season_id == season_db.id
-                        )
-                    )
-                    await db.execute(
-                        delete(ProtectionRequest).where(
-                            ProtectionRequest.season_id == season_db.id,
-                            ProtectionRequest.status == ProtectionRequestStatus.PENDING,
-                        )
-                    )
-                    await db.execute(
-                        update(ProtectionRequest)
-                        .where(
-                            ProtectionRequest.season_id == season_db.id,
-                            ProtectionRequest.status != ProtectionRequestStatus.PENDING,
-                        )
-                        .values(season_id=None, episode_id=None)
-                    )
-                    await db.execute(
-                        delete(DeleteRequest).where(
-                            DeleteRequest.season_id == season_db.id,
-                            DeleteRequest.status == ProtectionRequestStatus.PENDING,
-                        )
-                    )
-                    await db.execute(
-                        update(DeleteRequest)
-                        .where(
-                            DeleteRequest.season_id == season_db.id,
-                            DeleteRequest.status != ProtectionRequestStatus.PENDING,
-                        )
-                        .values(season_id=None, episode_id=None)
-                    )
-                    await db.execute(
-                        delete(ProtectedMedia).where(
-                            ProtectedMedia.season_id == season_db.id
-                        )
-                    )
-                    await db.delete(season_db)
-                    await db.flush()
-                    await _soft_remove_series_if_empty(db, candidate.series_id)
+                    await _drop_season_record(db, season_db)
 
             if not season_already_removed:
                 attributes = _build_reclaim_history_attributes(
@@ -13438,6 +13622,8 @@ async def _delete_season_candidates(
 async def _delete_episode_candidates(
     restrict_to_ids: frozenset[int] | None = None,
     approved_by: str = "system",
+    *,
+    pressure_dispatch: _PressureDispatch | None = None,
 ) -> int:
     """Delete episode level candidates via Sonarr (delete_episode_file / unmonitor_episode).
 
@@ -13565,6 +13751,8 @@ async def _delete_episode_candidates(
         cand_arr_action = _get_arr_action(
             candidate, episode_rules_by_id, default_arr_delete_behavior
         )
+        if pressure_dispatch is not None and cand_arr_action != "delete":
+            raise PressureUnavailable("Pressure cleanup only deletes files")
         if cand_arr_action != "unmonitor_only":
             async with async_db() as db:
                 file_peers = await _episode_file_peers(db, [series_obj.id])
@@ -13625,6 +13813,8 @@ async def _delete_episode_candidates(
         # (e.g. HD when UHD was targeted) if the matched one has nothing left.
         if proven_ref_ids:
             ordered_refs = [ref for ref in ordered_refs if ref.id in proven_ref_ids]
+        if pressure_dispatch is not None:
+            ordered_refs = _pressure_target_refs(ordered_refs, pressure_dispatch)
 
         for ref in ordered_refs:
             ref_client = service_manager.get_sonarr(ref.service_config_id)
@@ -13638,6 +13828,8 @@ async def _delete_episode_candidates(
             except PlaybackDeferred:
                 raise
             except Exception as e:
+                if pressure_dispatch is not None:
+                    raise
                 episode_state_unverified = True
                 last_sonarr_error = describe_exception(e)
                 LOG.warning(
@@ -13693,7 +13885,25 @@ async def _delete_episode_candidates(
                 if cand_arr_action in UNMONITOR_LIKE_ARR_ACTIONS and sonarr_ep_id:
                     await ref_client.unmonitor_episode(sonarr_ep_id)
                     LOG.debug(f"Unmonitored '{series_obj.title}' {ep_label} in Sonarr")
-                if cand_arr_action != "unmonitor_only":
+                if pressure_dispatch is not None:
+                    if [file.id for file in pressure_dispatch.target.files] != [
+                        sonarr_ep_file_id
+                    ]:
+                        raise PressureUnavailable(
+                            "The episode's Sonarr file changed before deletion"
+                        )
+                    # unmonitor like a season target so Sonarr does not grab it
+                    # again; check before unmonitoring, not just before the delete
+                    await _verify_pressure_dispatch(pressure_dispatch)
+                    if sonarr_ep_id:
+                        await ref_client.unmonitor_episode(sonarr_ep_id)
+                    await _delete_pressure_episode_files(
+                        pressure_dispatch,
+                        ref_client,
+                        ref.service_config_id,
+                        ref.arr_series_id,
+                    )
+                elif cand_arr_action != "unmonitor_only":
                     await ref_client.delete_episode_file(sonarr_ep_file_id)
                 deleted_via_sonarr = True
                 sonarr_ref_id = ref.arr_series_id
@@ -13710,9 +13920,11 @@ async def _delete_episode_candidates(
                         f" (file_id={sonarr_ep_file_id})"
                     )
                 break
-            except PlaybackDeferred:
+            except (PlaybackDeferred, _PressureDispatchAborted):
                 raise
             except Exception as e:
+                if pressure_dispatch is not None:
+                    raise
                 episode_state_unverified = True
                 last_sonarr_error = describe_exception(e)
                 LOG.warning(
@@ -13720,6 +13932,10 @@ async def _delete_episode_candidates(
                     f"'{series_obj.title}' {ep_label}: {e}"
                 )
 
+        if pressure_dispatch is not None and not deleted_via_sonarr:
+            raise PressureUnavailable(
+                last_sonarr_error or "Sonarr could not delete the episode's file"
+            )
         if last_sonarr_error == SHARED_EPISODE_FILE_ERROR:
             await _mark_candidate_delete_failure(candidate.id, last_sonarr_error)
             continue
@@ -13904,40 +14120,7 @@ async def _delete_episode_candidates(
                 )
 
                 if episode_db:
-                    await db.execute(
-                        delete(ProtectedMedia).where(
-                            ProtectedMedia.episode_id == episode_db.id
-                        )
-                    )
-                    await db.execute(
-                        delete(ProtectionRequest).where(
-                            ProtectionRequest.episode_id == episode_db.id,
-                            ProtectionRequest.status == ProtectionRequestStatus.PENDING,
-                        )
-                    )
-                    await db.execute(
-                        update(ProtectionRequest)
-                        .where(
-                            ProtectionRequest.episode_id == episode_db.id,
-                            ProtectionRequest.status != ProtectionRequestStatus.PENDING,
-                        )
-                        .values(episode_id=None)
-                    )
-                    await db.execute(
-                        delete(DeleteRequest).where(
-                            DeleteRequest.episode_id == episode_db.id,
-                            DeleteRequest.status == ProtectionRequestStatus.PENDING,
-                        )
-                    )
-                    await db.execute(
-                        update(DeleteRequest)
-                        .where(
-                            DeleteRequest.episode_id == episode_db.id,
-                            DeleteRequest.status != ProtectionRequestStatus.PENDING,
-                        )
-                        .values(episode_id=None)
-                    )
-                    await db.delete(episode_db)
+                    await _drop_episode_record(db, episode_db)
 
                 if (
                     deleted_episode_size is not None
@@ -13965,49 +14148,7 @@ async def _delete_episode_candidates(
                         )
                     ).scalar_one_or_none()
                     if remaining_episode is None:
-                        await db.execute(
-                            delete(ReclaimCandidate).where(
-                                ReclaimCandidate.season_id == season_db.id
-                            )
-                        )
-                        await db.execute(
-                            delete(ProtectionRequest).where(
-                                ProtectionRequest.season_id == season_db.id,
-                                ProtectionRequest.status
-                                == ProtectionRequestStatus.PENDING,
-                            )
-                        )
-                        await db.execute(
-                            update(ProtectionRequest)
-                            .where(
-                                ProtectionRequest.season_id == season_db.id,
-                                ProtectionRequest.status
-                                != ProtectionRequestStatus.PENDING,
-                            )
-                            .values(season_id=None, episode_id=None)
-                        )
-                        await db.execute(
-                            delete(DeleteRequest).where(
-                                DeleteRequest.season_id == season_db.id,
-                                DeleteRequest.status == ProtectionRequestStatus.PENDING,
-                            )
-                        )
-                        await db.execute(
-                            update(DeleteRequest)
-                            .where(
-                                DeleteRequest.season_id == season_db.id,
-                                DeleteRequest.status != ProtectionRequestStatus.PENDING,
-                            )
-                            .values(season_id=None, episode_id=None)
-                        )
-                        await db.execute(
-                            delete(ProtectedMedia).where(
-                                ProtectedMedia.season_id == season_db.id
-                            )
-                        )
-                        await db.delete(season_db)
-                        await db.flush()
-                        await _soft_remove_series_if_empty(db, candidate.series_id)
+                        await _drop_season_record(db, season_db)
 
             db.add(
                 ReclaimHistory(
@@ -14051,6 +14192,893 @@ async def _delete_episode_candidates(
         context="episode cleanup",
     )
     return deleted_count
+
+
+@dataclass(slots=True)
+class _SelectedSonarrCopy:
+    """A Sonarr copy a schedule named, verified against the live instance."""
+
+    config_id: int
+    series_id: int
+    client: SonarrClient
+    # the series folder as Sonarr reports it
+    folder: str
+    # every episode Sonarr holds, and those inside the scheduled scope
+    episodes: list[dict[str, object]]
+    scoped: list[dict[str, object]]
+    file_ids: list[int]
+    size: int
+    # Sonarr's paths of the files in scope
+    files: list[str]
+    # file ID -> (path, size) of those files, as verified for this run
+    inventory: dict[str, tuple[str, int]] = field(default_factory=dict)
+    # Retried deletions may only remove files recorded by the first run.
+    retrying: bool = False
+    # local directory to remove, when the action deletes folders itself
+    local_folder: Path | None = None
+    # progress, so an interrupted run still records what it did
+    applied: bool = False
+    entry_removed: bool = False
+
+    @property
+    def label(self) -> str:
+        return f"Sonarr config {self.config_id}"
+
+
+def _recorded_file_inventory(raw: object) -> dict[str, tuple[str, int]] | None:
+    """A copy's files as an earlier run saw them; None when it never recorded.
+
+    A malformed entry is dropped, so the file it described counts as new.
+    """
+    if not isinstance(raw, dict):
+        return None
+    recorded: dict[str, tuple[str, int]] = {}
+    for key, entry in cast(dict[object, object], raw).items():
+        if isinstance(entry, list | tuple) and len(entry) == 2:
+            path, size = cast(Sequence[object], entry)
+            recorded[str(key)] = (str(path), _coerce_int(size) or 0)
+    return recorded
+
+
+def _is_copy_limited(candidate: ReclaimCandidate) -> bool:
+    """A manual schedule naming Sonarr instances; rule candidates route by rule."""
+    return not candidate.matched_rule_ids and bool(
+        (candidate.matched_criteria or {}).get(MANUAL_ARR_CONFIG_IDS)
+    )
+
+
+def _sonarr_episodes_in_scope(
+    episodes: Sequence[dict[str, object]],
+    season_number: int | None,
+    episode_number: int | None,
+) -> list[dict[str, object]]:
+    return [
+        item
+        for item in episodes
+        if (season_number is None or item.get("seasonNumber") == season_number)
+        and (episode_number is None or item.get("episodeNumber") == episode_number)
+    ]
+
+
+def _local_sonarr_folder(
+    folder: str, config_id: int, path_mappings: list[dict[str, Any]]
+) -> Path | None:
+    """The directory a Sonarr path means to Reclaimerr.
+
+    A mapping that applies is authoritative: the unmapped path can be another
+    instance's copy, so it is never tried when the mapped one is missing.
+    """
+    local = resolve_path(
+        folder,
+        path_mappings,
+        service_type=Service.SONARR.value,
+        service_config_id=config_id,
+        warn_missing=False,
+    )
+    return local if local is not None and local.is_dir() else None
+
+
+def _folders_overlap(first: str, second: str) -> bool:
+    """Same directory or one inside the other, seeing through links and casing."""
+    paths = [
+        os.path.realpath(path) if os.path.exists(path) else path
+        for path in (first, second)
+    ]
+    for inner, outer in (paths, paths[::-1]):
+        if _path_is_inside_folder(
+            normalize_fpath(inner, strip_ending_slash=True),
+            normalize_fpath(outer, strip_ending_slash=True),
+        ):
+            return True
+        if os.path.exists(outer) and any(
+            os.path.exists(parent) and os.path.samefile(parent, outer)
+            for parent in (Path(inner), *Path(inner).parents)
+        ):
+            return True
+    return False
+
+
+def _verify_sonarr_location(
+    path: str,
+    config_id: int,
+    path_mappings: list[dict[str, Any]],
+    *,
+    directory: bool = False,
+) -> str:
+    """Resolve live paths against actual storage before comparing copies."""
+    local = resolve_path(
+        path,
+        path_mappings,
+        service_type=Service.SONARR.value,
+        service_config_id=config_id,
+        warn_missing=False,
+    )
+    if local is None or not (local.is_dir() if directory else local.is_file()):
+        raise ValueError(
+            f"Sonarr config {config_id}: cannot verify '{path}' on disk to show "
+            "the copies are separate; check the mount and path mapping"
+        )
+    return str(local.resolve(strict=True))
+
+
+# how many directory entries one folder may hold before the link scan gives up
+LINK_SCAN_LIMIT = 50_000
+
+
+class _LinkScanLimitError(Exception):
+    pass
+
+
+def _link_reaching(folder: str, targets: Iterable[str]) -> str | None:
+    """A link inside `folder` that resolves into or around one of `targets`.
+
+    Links are inspected, never followed. Raises _LinkScanLimitError past
+    LINK_SCAN_LIMIT entries and OSError when a directory cannot be read, so a
+    folder that was not fully looked at never passes.
+    """
+    wanted = list(targets)
+    visited = 0
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    for dirpath, dirnames, filenames in os.walk(
+        folder, followlinks=False, onerror=unreadable
+    ):
+        for name in (*dirnames, *filenames):
+            visited += 1
+            if visited > LINK_SCAN_LIMIT:
+                raise _LinkScanLimitError
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                target = os.path.realpath(path)
+                if any(_folders_overlap(target, other) for other in wanted):
+                    return path
+    return None
+
+
+def _require_no_link_between(
+    copy: _SelectedSonarrCopy,
+    other_id: int,
+    folder: str,
+    targets: Iterable[str],
+) -> None:
+    """Raise if `folder` holds a link reaching `targets`, or cannot be scanned."""
+    try:
+        link = _link_reaching(folder, targets)
+    except _LinkScanLimitError:
+        raise ValueError(
+            f"{copy.label}: '{folder}' holds more than {LINK_SCAN_LIMIT} entries, "
+            f"so it cannot be checked for links between this copy and Sonarr "
+            f"config {other_id}, which was not selected"
+        ) from None
+    except OSError as e:
+        raise ValueError(
+            f"{copy.label}: '{folder}' could not be checked for links between this "
+            f"copy and Sonarr config {other_id}, which was not selected ({e})"
+        ) from None
+    if link:
+        raise ValueError(
+            f"{copy.label} shares its folder with Sonarr config {other_id}, which "
+            f"was not selected ('{link}' is a link between the two copies)"
+        )
+
+
+async def _require_separate_folders(
+    copy: _SelectedSonarrCopy,
+    refs: Sequence[SeriesArrRef],
+    selected_ids: set[int],
+    path_mappings: list[dict[str, Any]],
+    *,
+    whole_series: bool,
+) -> None:
+    """Raise unless nothing this run removes can be inside an unselected copy.
+
+    Removing a whole series is judged by its folder. A season or episode is
+    judged by the files that will be deleted, resolved one by one: a folder
+    inside the series root can be a link into another copy's tree.
+
+    The other direction is checked too: every file an unselected copy's
+    instance lists (all of them, whatever the scope) is resolved, and must not
+    be, or be inside, anything this run removes. For a whole series, both
+    folders are also scanned for links between them, since a link need not
+    lead to a file Sonarr lists.
+    """
+    others = [ref for ref in refs if ref.service_config_id not in selected_ids]
+    if not others or not (whole_series or copy.files):
+        return
+    # location -> the Sonarr path it stands for, None for the series folder
+    mine: dict[str, str | None] = {
+        _verify_sonarr_location(path, copy.config_id, path_mappings): path
+        for path in copy.files
+    }
+    if whole_series:
+        mine[
+            _verify_sonarr_location(
+                copy.folder, copy.config_id, path_mappings, directory=True
+            )
+        ] = None
+    for other in others:
+        # The synced path can be stale: ask the instance where it keeps the
+        # series now, and compare against the synced path as well.
+        client = service_manager.get_sonarr(other.service_config_id)
+        live_path: str | None = None
+        if client is not None:
+            try:
+                live_path = (await client.get_series(other.arr_series_id)).path
+            except PlaybackDeferred:
+                raise
+            except Exception as e:
+                LOG.warning(
+                    f"Could not read Sonarr config {other.service_config_id}: {e}"
+                )
+        if not live_path:
+            raise ValueError(
+                f"{copy.label}: cannot confirm where Sonarr config "
+                f"{other.service_config_id}, which was not selected, keeps its "
+                "copy now, so the folders cannot be shown to be separate"
+            )
+        theirs = {
+            _verify_sonarr_location(
+                live_path, other.service_config_id, path_mappings, directory=True
+            )
+        }
+        if other.arr_series_path and other.arr_series_path != live_path:
+            if cached := _local_sonarr_folder(
+                other.arr_series_path, other.service_config_id, path_mappings
+            ):
+                theirs.add(str(cached.resolve(strict=True)))
+        for location, path in mine.items():
+            if any(_folders_overlap(location, folder) for folder in theirs):
+                raise ValueError(
+                    f"{copy.label} shares its folder with Sonarr config "
+                    f"{other.service_config_id}, which was not selected"
+                    + (f" ('{path}' is inside it)" if path else "")
+                    + " (instances reporting the same path need their own path "
+                    "mappings)"
+                )
+
+        # Their side: a file of theirs can be, through a link, one this run
+        # removes. Every file is checked, not just the scheduled scope's.
+        their_files: list[dict[str, Any]] | None = None
+        if client is not None:
+            try:
+                their_files = list(await client.get_episode_files(other.arr_series_id))
+            except PlaybackDeferred:
+                raise
+            except Exception as e:
+                LOG.warning(
+                    f"Could not list files of Sonarr config "
+                    f"{other.service_config_id}: {e}"
+                )
+        if their_files is None:
+            raise ValueError(
+                f"{copy.label}: cannot list the files of Sonarr config "
+                f"{other.service_config_id}, which was not selected, so they "
+                "cannot be shown to be separate from this copy"
+            )
+        for record in their_files:
+            their_path = str(record.get("path") or "")
+            if not their_path:
+                raise ValueError(
+                    f"{copy.label}: Sonarr config {other.service_config_id}, which "
+                    "was not selected, did not report a path for episode file "
+                    f"{record.get('id')}, so it cannot be shown to be separate"
+                )
+            location = _verify_sonarr_location(
+                their_path, other.service_config_id, path_mappings
+            )
+            if any(_folders_overlap(location, removed) for removed in mine):
+                raise ValueError(
+                    f"{copy.label} shares its folder with Sonarr config "
+                    f"{other.service_config_id}, which was not selected "
+                    f"(its file '{their_path}' is, or is inside, what this run "
+                    "would remove)"
+                )
+
+        if whole_series:
+            for location in theirs:
+                _require_no_link_between(copy, other.service_config_id, location, mine)
+            for location in mine:
+                if os.path.isdir(location):
+                    _require_no_link_between(
+                        copy, other.service_config_id, location, theirs
+                    )
+
+
+async def _verify_selected_sonarr_copy(
+    series: Series,
+    config_id: int,
+    refs: Sequence[SeriesArrRef],
+    selected_ids: set[int],
+    *,
+    season_number: int | None,
+    episode_number: int | None,
+    action: ArrDeleteAction,
+    path_mappings: list[dict[str, Any]],
+    recorded: dict[str, tuple[str, int]] | None,
+    retry_remedy: str = "cancel and schedule it again",
+) -> _SelectedSonarrCopy:
+    """Prove a named instance still holds this series. Raises ValueError otherwise.
+
+    Never substitutes the default client: a series ID means a different entry
+    on every instance. `recorded` is what an earlier run of the schedule saw
+    on this instance; a retry deletes nothing that differs from it.
+    """
+    label = f"Sonarr config {config_id}"
+    ref = next((r for r in refs if r.service_config_id == config_id), None)
+    if ref is None:
+        raise ValueError(f"{label} is no longer linked to this series")
+    client = service_manager.get_sonarr(config_id)
+    if client is None:
+        raise ValueError(f"{label} is not available")
+
+    live = await client.get_series(ref.arr_series_id)
+    same_id = bool(
+        (series.tvdb_id and str(live.tvdb_id) == str(series.tvdb_id))
+        or (live.tmdb_id and live.tmdb_id == series.tmdb_id)
+    )
+    folder = normalize_fpath(live.path or "", strip_ending_slash=True)
+    saved = normalize_fpath(ref.arr_series_path or "", strip_ending_slash=True)
+    if not same_id or not folder or (saved and saved != folder):
+        raise ValueError(
+            f"{label} entry {ref.arr_series_id} no longer matches this series; "
+            "run a sync and schedule again"
+        )
+
+    episodes = await client.get_episodes(ref.arr_series_id)
+    scoped = _sonarr_episodes_in_scope(episodes, season_number, episode_number)
+    if season_number is not None and not scoped:
+        raise ValueError(f"{label} does not list the scheduled season or episode")
+    file_ids = list(
+        dict.fromkeys(
+            file_id
+            for item in scoped
+            if (file_id := _coerce_int(item.get("episodeFileId")))
+        )
+    )
+
+    if action != "unmonitor_only":
+        if any(
+            _coerce_int(item.get("episodeFileId")) in file_ids
+            for item in episodes
+            if item not in scoped
+        ):
+            raise ValueError(f"{label}: {SHARED_EPISODE_FILE_ERROR}")
+
+    records = {
+        _coerce_int(item.get("id")): item
+        for item in await client.get_episode_files(ref.arr_series_id)
+    }
+    in_scope = [records[file_id] for file_id in file_ids if file_id in records]
+    if action != "unmonitor_only":
+        unlisted = [
+            file_id
+            for file_id in file_ids
+            if file_id not in records or not records[file_id].get("path")
+        ]
+        if unlisted:
+            raise ValueError(
+                f"{label} did not report a path for episode files {unlisted}, "
+                "so they cannot be checked before deletion"
+            )
+    copy = _SelectedSonarrCopy(
+        config_id=config_id,
+        series_id=ref.arr_series_id,
+        client=client,
+        folder=folder,
+        episodes=episodes,
+        scoped=scoped,
+        file_ids=file_ids,
+        size=sum(_coerce_int(item.get("size")) or 0 for item in in_scope),
+        files=[str(item["path"]) for item in in_scope if item.get("path")],
+        inventory={
+            str(_coerce_int(item.get("id"))): (
+                str(item.get("path") or ""),
+                _coerce_int(item.get("size")) or 0,
+            )
+            for item in in_scope
+        },
+        retrying=recorded is not None,
+    )
+    if recorded is not None and action != "unmonitor_only":
+        # A retry: Sonarr may have replaced a file since the first run, and
+        # the library may not have indexed the new one yet.
+        changed = sorted(
+            path
+            for key, (path, size) in copy.inventory.items()
+            if recorded.get(key) != (path, size)
+        )
+        if changed:
+            raise ValueError(
+                f"{label} lists files that were not there when this deletion was "
+                f"first run ({', '.join(changed)}); {retry_remedy}"
+            )
+
+    if action == "unmonitor" and season_number is None and not copy.retrying:
+        root = _local_sonarr_folder(folder, config_id, path_mappings)
+        if root:
+            copy.local_folder = root
+        elif file_ids:
+            raise ValueError(
+                f"{label} folder '{folder}' was not found by Reclaimerr (through "
+                "its path mapping, when one applies)"
+            )
+    if action != "unmonitor_only":
+        await _require_separate_folders(
+            copy,
+            refs,
+            selected_ids,
+            path_mappings,
+            whole_series=(
+                season_number is None
+                and not copy.retrying
+                and (action != "unmonitor" or copy.local_folder is not None)
+            ),
+        )
+    return copy
+
+
+async def _remove_selected_sonarr_copy(
+    copy: _SelectedSonarrCopy,
+    *,
+    season_number: int | None,
+    episode_number: int | None,
+    action: ArrDeleteAction,
+    add_import_exclusion: bool,
+) -> None:
+    """Apply the scheduled action to one verified copy, touching nothing else."""
+    client = copy.client
+    keep_files = action == "unmonitor_only"
+
+    if season_number is None:
+        if action in UNMONITOR_LIKE_ARR_ACTIONS:
+            await client.unmonitor_series([copy.series_id])
+        else:
+            if copy.retrying and copy.file_ids:
+                await client.delete_episode_files(copy.file_ids)
+            await client.delete_series(
+                copy.series_id,
+                delete_files=not copy.retrying,
+                add_import_exclusion=add_import_exclusion,
+            )
+            copy.applied = copy.entry_removed = True
+            return
+    elif episode_number is None:
+        await client.update_season_monitoring(
+            copy.series_id, season_number, monitored=False
+        )
+    elif action in UNMONITOR_LIKE_ARR_ACTIONS:
+        for item in copy.scoped:
+            if episode_id := _coerce_int(item.get("id")):
+                await client.unmonitor_episode(episode_id)
+    if keep_files:
+        copy.applied = True
+        return
+
+    if copy.local_folder is not None:
+        await playback_checkpoint(path=str(copy.local_folder), directory=True)
+        with operation_step(
+            "filesystem_cleanup", path=copy.local_folder, subject="directory"
+        ):
+            shutil.rmtree(str(copy.local_folder))
+        playback_step_completed("Removed folder " + str(copy.local_folder))
+        if copy.local_folder.exists():
+            raise ValueError(f"'{copy.local_folder}' still exists after removal")
+    elif copy.file_ids:
+        # exactly the files that were verified, never a folder or a listing
+        # Sonarr builds for itself
+        await client.delete_episode_files(copy.file_ids)
+    copy.applied = True
+
+    if action == "remove_if_empty" and season_number is not None:
+        try:
+            fresh = await client.get_series(copy.series_id)
+            if all(
+                (s.statistics or {}).get("episodeFileCount", 0) == 0
+                for s in fresh.seasons
+            ):
+                await client.delete_series(
+                    copy.series_id,
+                    delete_files=False,
+                    add_import_exclusion=add_import_exclusion,
+                )
+                copy.entry_removed = True
+        except PlaybackDeferred:
+            raise
+        except Exception as e:
+            LOG.warning(f"Could not check/remove empty series on {copy.label}: {e}")
+
+
+async def _unselected_sonarr_copy_remains(
+    refs: Sequence[SeriesArrRef],
+    selected_ids: set[int],
+    season_number: int | None,
+    episode_number: int | None,
+) -> bool:
+    """True unless every other instance confirms it has nothing in this scope."""
+    for ref in refs:
+        if ref.service_config_id in selected_ids:
+            continue
+        client = service_manager.get_sonarr(ref.service_config_id)
+        if client is None:
+            return True
+        try:
+            episodes = await client.get_episodes(ref.arr_series_id)
+        except PlaybackDeferred:
+            raise
+        except Exception as e:
+            LOG.warning(
+                f"Could not check Sonarr config {ref.service_config_id} for a "
+                f"remaining copy: {e} - keeping the library records"
+            )
+            return True
+        if any(
+            item.get("hasFile") or _coerce_int(item.get("episodeFileId"))
+            for item in _sonarr_episodes_in_scope(
+                episodes, season_number, episode_number
+            )
+        ):
+            return True
+    return False
+
+
+@candidate_scope
+async def _delete_copy_limited_candidates(
+    candidate_ids: frozenset[int],
+    approved_by: str = "system",
+) -> int:
+    """Run manual schedules that name the Sonarr copies they may remove.
+
+    Every named copy is verified before any is touched, there is no default
+    client or media server fallback, and the candidate only completes once all
+    of them are done. Returns the number completed.
+    """
+    completed = 0
+    async with async_db() as db:
+        settings_row = (await db.execute(select(GeneralSettings))).scalars().first()
+        candidates: Sequence[ReclaimCandidate] = (
+            await db.scalars(
+                select(ReclaimCandidate)
+                .join(Series, ReclaimCandidate.series_id == Series.id)
+                .where(ReclaimCandidate.id.in_(candidate_ids))
+                .where(Series.removed_at.is_(None))
+            )
+        ).all()
+        if settings_row and settings_row.favorites_ignore_enabled and candidates:
+            candidates, _ = await _filter_series_candidates_by_favorites(
+                db,
+                candidates,
+                protect_all_users=bool(settings_row.favorites_protect_all_users),
+                usernames={
+                    _normalize_favorites_username(str(raw))
+                    for raw in settings_row.favorites_usernames or []
+                    if str(raw).strip()
+                },
+            )
+    action: ArrDeleteAction = _coerce_arr_delete_fallback(
+        settings_row.default_arr_delete_behavior if settings_row else None
+    )
+    add_import_exclusion = (
+        settings_row.add_arr_import_exclusions_on_delete if settings_row else True
+    )
+    path_mappings: list[dict[str, Any]] = (
+        settings_row.path_mappings or [] if settings_row else []
+    )
+
+    for candidate in candidates:
+        select_candidate(candidate.id)
+        async with async_db() as db:
+            series = await db.get(Series, candidate.series_id)
+            season = (
+                await db.get(Season, candidate.season_id)
+                if candidate.season_id
+                else None
+            )
+            episode = (
+                await db.get(Episode, candidate.episode_id)
+                if candidate.episode_id
+                else None
+            )
+            refs = (
+                await db.scalars(
+                    select(SeriesArrRef)
+                    .where(SeriesArrRef.series_id == candidate.series_id)
+                    .order_by(SeriesArrRef.service_config_id)
+                )
+            ).all()
+        if (
+            series is None
+            or (candidate.season_id and season is None)
+            or (candidate.episode_id and episode is None)
+        ):
+            continue
+        season_number = season.season_number if season else None
+        episode_number = episode.episode_number if episode else None
+        label = series.title
+        if season_number is not None:
+            label += f" S{season_number:02d}"
+        if episode_number is not None:
+            label += f"E{episode_number:02d}"
+        criteria = candidate.matched_criteria or {}
+        selected_ids = set(criteria[MANUAL_ARR_CONFIG_IDS])
+        removed_before = set(criteria.get(MANUAL_ARR_REMOVED_IDS) or [])
+        finished_before = set(criteria.get(MANUAL_ARR_FINISHED_IDS) or [])
+        recorded_raw = criteria.get(MANUAL_ARR_FILE_INVENTORY)
+        recorded_files: dict[str, object] = (
+            dict(recorded_raw) if isinstance(recorded_raw, dict) else {}
+        )
+        schedule_id = criteria.get("scheduled_deletion_id")
+
+        # Canceling is final for a deletion request (#529), so its schedule
+        # cannot be made again; the checks stay the same either way.
+        retry_remedy = (
+            "a deletion request cannot be scheduled again, so an administrator "
+            "must review this copy in Sonarr directly"
+            if candidate.delete_request_id is not None
+            else "cancel and schedule it again"
+        )
+        copies: list[_SelectedSonarrCopy] = []
+        errors: list[str] = []
+        # a copy an earlier run finished is not looked at or touched again
+        for config_id in sorted(selected_ids - removed_before - finished_before):
+            recorded = _recorded_file_inventory(recorded_files.get(str(config_id)))
+            if (
+                recorded is None
+                and (removed_before or finished_before)
+                and action != "unmonitor_only"
+            ):
+                # every copy is recorded before the first one is touched
+                errors.append(
+                    f"Sonarr config {config_id} has no record of the files it held "
+                    f"when this deletion was first run; {retry_remedy}"
+                )
+                continue
+            try:
+                copies.append(
+                    await _verify_selected_sonarr_copy(
+                        series,
+                        config_id,
+                        refs,
+                        selected_ids,
+                        season_number=season_number,
+                        episode_number=episode_number,
+                        action=action,
+                        path_mappings=path_mappings,
+                        recorded=recorded,
+                        retry_remedy=retry_remedy,
+                    )
+                )
+            except PlaybackDeferred:
+                raise
+            except ValueError as e:
+                errors.append(str(e))
+            except Exception as e:
+                errors.append(
+                    f"Sonarr config {config_id} could not be checked: "
+                    f"{describe_exception(e)}"
+                )
+        if errors:
+            await _mark_candidate_delete_failure(
+                candidate.id,
+                f"Nothing was removed from '{label}' by this run: {'; '.join(errors)}",
+            )
+            continue
+
+        fresh = {
+            str(copy.config_id): {
+                key: [path, size] for key, (path, size) in copy.inventory.items()
+            }
+            for copy in copies
+            if action != "unmonitor_only"
+            and _recorded_file_inventory(recorded_files.get(str(copy.config_id)))
+            is None
+        }
+        if fresh and schedule_id:
+            # What each copy held before anything was removed: a retry deletes
+            # only these files, whatever the library shows by then.
+            async with async_db() as db:
+                schedule = await db.get(ScheduledDeletion, schedule_id)
+                if schedule:
+                    schedule.target = {
+                        **schedule.target,
+                        "arr_file_inventory": {
+                            **(schedule.target.get("arr_file_inventory") or {}),
+                            **fresh,
+                        },
+                    }
+                    await db.commit()
+
+        done: list[_SelectedSonarrCopy] = []
+        deferred: PlaybackDeferred | None = None
+        for copy in copies:
+            try:
+                await _remove_selected_sonarr_copy(
+                    copy,
+                    season_number=season_number,
+                    episode_number=episode_number,
+                    action=action,
+                    add_import_exclusion=add_import_exclusion,
+                )
+                done.append(copy)
+                playback_step_completed(f"Finished {copy.label}")
+            except PlaybackDeferred as exc:
+                # record what was already done before passing it on
+                deferred = exc
+                break
+            except Exception as e:
+                errors.append(f"{copy.label}: {describe_exception(e)}")
+                LOG.error(f"Could not remove '{label}' from {copy.label}: {e}")
+
+        keep_files = action == "unmonitor_only"
+        history_action = (
+            "unmonitored_only"
+            if keep_files
+            else "unmonitored"
+            if action == "unmonitor"
+            else "deleted"
+        )
+        copy_remains = (
+            keep_files
+            or bool(errors)
+            or deferred is not None
+            or await _unselected_sonarr_copy_remains(
+                refs, selected_ids, season_number, episode_number
+            )
+        )
+        applied = [copy for copy in copies if copy.applied]
+        # a copy with no files in scope removed nothing worth recording
+        changed = [copy for copy in applied if keep_files or copy.file_ids]
+        entries_removed = {copy.config_id for copy in copies if copy.entry_removed}
+
+        async with async_db() as db:
+            for copy in changed:
+                db.add(
+                    ReclaimHistory(
+                        approved_by=approved_by,
+                        media_type=MediaType.SERIES,
+                        tmdb_id=series.tmdb_id,
+                        name=label,
+                        size=copy.size or None,
+                        action=history_action,
+                    )
+                )
+            # A rescheduled run must not look for entries this one deleted.
+            if (done or entries_removed) and schedule_id:
+                schedule = await db.get(ScheduledDeletion, schedule_id)
+                if schedule:
+                    schedule.target = {
+                        **schedule.target,
+                        "removed_arr_config_ids": sorted(
+                            removed_before | entries_removed
+                        ),
+                        "finished_arr_config_ids": sorted(
+                            finished_before | {copy.config_id for copy in done}
+                        ),
+                    }
+            if not errors and deferred is None:
+                await db.execute(
+                    delete(ReclaimCandidate).where(ReclaimCandidate.id == candidate.id)
+                )
+            # The series, season and episode rows are shared by all copies, so
+            # they only go once no copy is left.
+            if not copy_remains:
+                series_db = await db.get(Series, series.id)
+                if episode is not None and season is not None:
+                    episode_db = await db.get(Episode, episode.id)
+                    season_db = await db.get(Season, season.id)
+                    size = episode_db.size or 0 if episode_db else 0
+                    if episode_db:
+                        await _drop_episode_record(db, episode_db)
+                    if season_db:
+                        season_db.size = max(0, (season_db.size or 0) - size)
+                        if season_db.episode_count:
+                            season_db.episode_count -= 1
+                    if series_db and series_db.size:
+                        series_db.size = max(0, series_db.size - size)
+                    await db.flush()
+                    if season_db and not await db.scalar(
+                        select(Episode.id)
+                        .where(Episode.season_id == season.id)
+                        .limit(1)
+                    ):
+                        await _drop_season_record(db, season_db)
+                elif season is not None:
+                    season_db = await db.get(Season, season.id)
+                    if series_db and series_db.size:
+                        series_db.size = max(0, series_db.size - (season.size or 0))
+                    if season_db:
+                        await _drop_season_record(db, season_db)
+                elif series_db:
+                    series_db.removed_at = datetime.now(UTC)
+                    series_db.added_at = None
+            await db.commit()
+
+        if (
+            not copy_remains
+            and season is None
+            and service_manager.has_seerr
+            and series.tmdb_id
+        ):
+            await _reset_seerr_tv_requests(series.tmdb_id)
+
+        for copy in changed:
+            # the narrowest path that covers what was removed
+            event_path = copy.folder
+            local_path = copy.local_folder
+            if episode_number is not None and copy.files:
+                event_path = copy.files[0]
+            elif season_number is not None:
+                if local_path:
+                    event_path = f"{copy.folder}/{local_path.name}"
+                elif copy.files:
+                    event_path = normalize_fpath(copy.files[0]).rsplit("/", 1)[0]
+            await _dispatch_reclaim_event(
+                action=history_action,
+                media_type=MediaType.SERIES,
+                title=series.title,
+                tmdb_id=series.tmdb_id,
+                candidate_id=candidate.id,
+                path=event_path,
+                local_path=str(local_path) if local_path else None,
+                service_type=Service.SONARR,
+                service_config_id=copy.config_id,
+                season_id=candidate.season_id,
+                season_number=season_number,
+                episode_id=candidate.episode_id,
+                episode_number=episode_number,
+                reclaimed_bytes=None if keep_files else copy.size or None,
+            )
+        if applied and not keep_files:
+            # Path scans only: a shared media server item may be another copy.
+            await _reconcile_media_server_after_delete(
+                item_id=None,
+                paths=[copy.folder for copy in applied],
+                allow_delete_item=False,
+                context=f"copy cleanup '{label}'",
+            )
+        await _best_effort_sonarr_refresh(
+            {
+                copy.config_id: {copy.series_id}
+                for copy in applied
+                if not copy.entry_removed
+            },
+            context="copy cleanup",
+        )
+
+        if deferred is not None:
+            raise deferred
+        if errors:
+            removed = ", ".join(copy.label for copy in done) or "none"
+            await _mark_candidate_delete_failure(
+                candidate.id,
+                f"Not every selected copy of '{label}' was removed (done: "
+                f"{removed}): {'; '.join(errors)}",
+            )
+        else:
+            completed += 1
+
+    return completed
 
 
 @candidate_scope
@@ -14495,6 +15523,18 @@ async def _delete_verified_pressure_target(
             before_delete=partial(_verify_pressure_dispatch, dispatch),
             verify_removed=target.verify_removed,
         )
+    elif target.episode_id is not None:
+        deleted = await _delete_episode_candidates(
+            frozenset(candidate_ids),
+            approved_by=approved_by,
+            pressure_dispatch=dispatch,
+        )
+    elif target.season_id is not None:
+        deleted = await _delete_season_candidates(
+            frozenset(candidate_ids),
+            approved_by=approved_by,
+            pressure_dispatch=dispatch,
+        )
     else:
         deleted = await _delete_series_candidates(
             frozenset(candidate_ids),
@@ -14502,6 +15542,43 @@ async def _delete_verified_pressure_target(
             pressure_dispatch=dispatch,
         )
     return deleted, 1 - deleted
+
+
+def _pressure_target_refs(
+    refs: Sequence[SeriesArrRef], dispatch: _PressureDispatch
+) -> list[SeriesArrRef]:
+    """Keep only the Sonarr entry the pressure target was planned against."""
+    route = (dispatch.target.config_id, dispatch.target.arr_id)
+    matching = [
+        ref for ref in refs if (ref.service_config_id, ref.arr_series_id) == route
+    ]
+    if not matching:
+        raise PressureUnavailable("The Sonarr route changed before deletion")
+    return matching
+
+
+async def _delete_pressure_episode_files(
+    dispatch: _PressureDispatch,
+    client: SonarrClient,
+    config_id: int,
+    arr_series_id: int,
+) -> None:
+    """Delete exactly the files a pressure season/episode target was planned with."""
+    target = dispatch.target
+    if (
+        target.client is not client
+        or target.config_id != config_id
+        or target.arr_id != arr_series_id
+    ):
+        raise PressureUnavailable("The Sonarr route changed before deletion")
+    for index, file in enumerate(target.files):
+        await client.delete_episode_file(
+            file.id,
+            before_delete=partial(
+                _verify_pressure_dispatch, dispatch, allow_stop=index == 0
+            ),
+        )
+    await target.verify_removed()
 
 
 async def _delete_specific_candidates_impl(
@@ -14534,6 +15611,16 @@ async def _delete_specific_candidates_impl(
             ).where(ReclaimCandidate.id.in_(restrict))
         )
         rows = result.all()
+        copy_limited_ids = frozenset(
+            candidate.id
+            for candidate in await db.scalars(
+                select(ReclaimCandidate).where(
+                    ReclaimCandidate.id.in_(restrict),
+                    ReclaimCandidate.media_type == MediaType.SERIES,
+                )
+            )
+            if _is_copy_limited(candidate)
+        )
 
     found_ids = {r[0] for r in rows}
     all_rule_ids = {
@@ -14610,21 +15697,28 @@ async def _delete_specific_candidates_impl(
                 delete_ids_by_type[MediaType.MOVIE], MediaType.MOVIE
             )
 
-    if MediaType.SERIES in types:
+    if copy_limited_ids:
+        delete_deleted += await _delete_copy_limited_candidates(
+            copy_limited_ids, approved_by=approved_by
+        )
+
+    # An empty restriction would mean every candidate to the functions below.
+    series_ids = frozenset(
+        delete_ids_by_type.get(MediaType.SERIES, set()) - copy_limited_ids
+    )
+    if series_ids:
         if _has_delete_route(MediaType.SERIES):
             delete_deleted += await _delete_series_candidates(
-                restrict_to_ids=delete_restrict, approved_by=approved_by
+                restrict_to_ids=series_ids, approved_by=approved_by
             )
             delete_deleted += await _delete_season_candidates(
-                restrict_to_ids=delete_restrict, approved_by=approved_by
+                restrict_to_ids=series_ids, approved_by=approved_by
             )
             delete_deleted += await _delete_episode_candidates(
-                restrict_to_ids=delete_restrict, approved_by=approved_by
+                restrict_to_ids=series_ids, approved_by=approved_by
             )
         else:
-            await _mark_no_delete_route(
-                delete_ids_by_type[MediaType.SERIES], MediaType.SERIES
-            )
+            await _mark_no_delete_route(series_ids, MediaType.SERIES)
 
     delete_failed = max(0, len(delete_ids) - delete_deleted)
     failed = move_failed + delete_failed + profile_failed

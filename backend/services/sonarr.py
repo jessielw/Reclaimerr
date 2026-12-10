@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -940,22 +940,11 @@ class SonarrClient:
         if not episode_file_ids:
             return
 
-        await guard_arr_removal(self, Service.SONARR, episode_file_ids, files=True)
-        # delete the episode files in bulk
-        status_code, _ = await self._make_request(
-            "DELETE",
-            "episodefile/bulk",
-            json={"episodeFileIds": list(dict.fromkeys(episode_file_ids))},
-            timeout=120,
-            error_context=(
-                f"Failed to delete season {season_number} files for series {series_id} "
-                "via Sonarr"
-            ),
+        await _bulk_delete_episode_files(
+            self,
+            episode_file_ids,
+            f"Failed to delete season {season_number} files for series {series_id}",
         )
-        if status_code != 200:
-            raise ValueError(
-                f"Failed to delete season {season_number} files for series {series_id} (status: {status_code})"
-            )
 
     async def get_episodes(
         self, series_id: int, season_number: int | None = None
@@ -1099,6 +1088,24 @@ class SonarrClient:
             )
 
     @observe_step(
+        "provider_delete",
+        subject="provider_request",
+        provider="sonarr",
+        reference="episode_file_ids",
+    )
+    async def delete_episode_files(self, episode_file_ids: Sequence[int]) -> None:
+        """Delete exactly these episode files in one request.
+
+        Args:
+            episode_file_ids: Sonarr episode file IDs
+        """
+        await _bulk_delete_episode_files(
+            self,
+            episode_file_ids,
+            f"Failed to delete {len(set(episode_file_ids))} episode files",
+        )
+
+    @observe_step(
         "provider_unmonitor",
         subject="provider_request",
         provider="sonarr",
@@ -1134,3 +1141,22 @@ class SonarrClient:
             if response.status_code == 200:
                 return True
             raise ValueError(f"Unexpected status code: {response.status_code}")
+
+
+async def _bulk_delete_episode_files(
+    client: SonarrClient, episode_file_ids: Sequence[int], failure: str
+) -> None:
+    """Guard, then delete these episode files in one bulk request."""
+    ids = list(dict.fromkeys(episode_file_ids))
+    if not ids:
+        return
+    await guard_arr_removal(client, Service.SONARR, ids, files=True)
+    status_code, _ = await client._make_request(
+        "DELETE",
+        "episodefile/bulk",
+        json={"episodeFileIds": ids},
+        timeout=120,
+        error_context=f"{failure} via Sonarr",
+    )
+    if status_code != 200:
+        raise ValueError(f"{failure} (status: {status_code})")
