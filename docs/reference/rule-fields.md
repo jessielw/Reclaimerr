@@ -62,6 +62,7 @@ Operators: `equals`, `exists`, `greater_than`, `greater_than_or_equal`, `less_th
 | `rottentomatoes.tomato_meter` | Rotten Tomatoes Tomatometer | all | whole number 0-100 |
 | `rottentomatoes.tomato_vote_count` | Rotten Tomatoes Tomatometer votes | all | whole number >= 0 |
 | `season.days_since_air_date` | Days since season aired | season, episode | days |
+| `season.days_since_watched_this_or_earlier` | Days since watched in this or earlier seasons | season, episode | latest watch across regular seasons up to this one; missing if none watched |
 | `season.episode_count` | Episode count | season, episode |  |
 | `season.position_by_air_date` | Season position by air date | season |  |
 | `season.season_number` | Season number | season, episode |  |

@@ -2154,6 +2154,81 @@ class CleanupMediaRuleTests(unittest.TestCase):
             _evaluate_rule_for_episode(series, season_1, episode, airing, {}, [])
         )
 
+    def test_days_since_watched_this_or_earlier_carries_forward(self) -> None:
+        now = datetime.now(UTC)
+        series = Series(title="Series", tmdb_id=2, size=20 * 1024**3)
+        series.id = 42
+        watched = {1: 200, 2: 180, 4: 15, 6: 5}
+        seasons = [
+            Season(
+                series_id=42,
+                season_number=number,
+                size=1024,
+                last_viewed_at=(
+                    now - timedelta(days=watched[number]) if number in watched else None
+                ),
+            )
+            for number in range(0, 9)
+        ]
+        # A recent special watch is ignored.
+        seasons[0].last_viewed_at = now - timedelta(days=1)
+        series.seasons = seasons
+        field = "season.days_since_watched_this_or_earlier"
+        protect = _make_single_condition_rule(
+            name="recent",
+            media_type=MediaType.SERIES,
+            target_scope=TARGET_SEASON,
+            field=field,
+            operator="less_than",
+            value=90,
+        )
+        unwatched = _make_single_condition_rule(
+            name="none",
+            media_type=MediaType.SERIES,
+            target_scope=TARGET_SEASON,
+            field=field,
+            operator="not_exists",
+        )
+        protected = [
+            s.season_number
+            for s in seasons
+            if _evaluate_rule_for_season(series, s, protect, {}, [])
+        ]
+        self.assertEqual(protected, [4, 5, 6, 7, 8])
+        self.assertTrue(
+            _evaluate_rule_for_season(series, seasons[0], unwatched, {}, [])
+        )
+        self.assertFalse(
+            _evaluate_rule_for_season(series, seasons[3], unwatched, {}, [])
+        )
+
+        # A watch from before the season's current copy was added does not count.
+        seasons[1].added_at = now
+        seasons[2].added_at = now
+        self.assertTrue(
+            _evaluate_rule_for_season(series, seasons[2], unwatched, {}, [])
+        )
+
+        episode = Episode(season_id=1, episode_number=1, size=1024)
+        episode_rule = _make_single_condition_rule(
+            name="recent-ep",
+            media_type=MediaType.SERIES,
+            target_scope=TARGET_EPISODE,
+            field=field,
+            operator="less_than",
+            value=90,
+        )
+        self.assertTrue(
+            _evaluate_rule_for_episode(
+                series, seasons[5], episode, episode_rule, {}, []
+            )
+        )
+        self.assertFalse(
+            _evaluate_rule_for_episode(
+                series, seasons[3], episode, episode_rule, {}, []
+            )
+        )
+
     def test_sonarr_series_status_requires_consistent_refs(self) -> None:
         ended_states = [
             _SonarrRefRuleState(1, 101, series_status="ended"),

@@ -454,10 +454,13 @@ These fields describe the season a season or episode rule is looking at, whichev
 | Days since season finale aired | Days since this season's finale aired; missing until it has |
 | Days since season's last episode aired | Days since the most recent aired episode of this season |
 | Is oldest available season | This is the lowest-numbered regular season still in the library |
+| Days since watched in this or earlier seasons | Days since the most recent watch in this season or any lower-numbered regular season |
 
 The Sonarr fields read the series' full Sonarr episode list, one request per series, only when an enabled rule uses them. Episode monitoring, file status, and watch history are not considered. When a series is in more than one Sonarr instance, their episodes are combined, so a season stays unfinished while any instance still lists an unaired episode. If Sonarr cannot return a series' episodes, the values are unknown and existing automated protections for that rule and series are kept.
 
 `Is oldest available season` uses the seasons in your library, not every season Sonarr knows about, and ignores season 0. Deleting that season makes the next one the oldest, so seasons are removed in order without gaps.
+
+`Days since watched in this or earlier seasons` lets one protect rule keep the season someone is watching and every season after it, while older seasons stay eligible. It takes the latest watch from any user and media server across this season and every earlier regular season, ordered by season number. Season 0 is ignored, and a watch from before a season's current copy was added does not count. If none of those seasons has been watched, the value is missing, so `less than` does not match.
 
 Typical rules:
 
@@ -473,6 +476,10 @@ Days since season finale aired > 90                          (candidate)
 ```text
 Is oldest available season is true
 Season fully watched is true                                 (candidate)
+```
+
+```text
+Days since watched in this or earlier seasons < 90           (protect)
 ```
 
 ### Targeting One Copy Of A Series

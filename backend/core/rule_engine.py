@@ -206,6 +206,7 @@ FIELD_LABELS: dict[str, str] = {
     "season.is_latest_season": "Is latest season",
     "season.seasons_from_latest": "Seasons from latest",
     "season.is_oldest_season": "Is oldest available season",
+    "season.days_since_watched_this_or_earlier": "Days since watched in this or earlier seasons",
     "episode.number": "Episode number",
     "episode.season_number": "Episode season number",
     "episode.air_date": "Episode air date",
@@ -415,6 +416,7 @@ NUMERIC_FIELDS = {
     "season.episode_count",
     "season.watched_percent",
     "season.seasons_from_latest",
+    "season.days_since_watched_this_or_earlier",
     "sonarr.days_since_season_finale",
     "sonarr.days_since_season_last_aired",
     "episode.number",
@@ -919,6 +921,7 @@ TARGET_SCOPE_ALLOWED_FIELDS: dict[str, set[str]] = {
         "season.is_latest_season",
         "season.is_oldest_season",
         "season.season_number",
+        "season.days_since_watched_this_or_earlier",
         "season.seasons_from_latest",
         "season.position_by_air_date",
         "season.watched_percent",
@@ -1011,6 +1014,7 @@ TARGET_SCOPE_ALLOWED_FIELDS: dict[str, set[str]] = {
         "season.is_latest_season",
         "season.is_oldest_season",
         "season.season_number",
+        "season.days_since_watched_this_or_earlier",
         "season.seasons_from_latest",
         "season.watched_percent",
         "seerr.requested",
@@ -3269,6 +3273,9 @@ def _build_context(
             "season.is_latest_season": is_latest_season,
             "season.seasons_from_latest": seasons_from_latest,
             "season.is_oldest_season": is_oldest_season,
+            "season.days_since_watched_this_or_earlier": _days_since_watched_this_or_earlier(
+                series, season.season_number, now
+            ),
             **_sonarr_season_context(
                 _sonarr_resolver, series.id, season.season_number, now
             ),
@@ -3520,6 +3527,9 @@ def _build_context(
             "season.is_latest_season": is_latest_season_ep,
             "season.seasons_from_latest": seasons_from_latest_ep,
             "season.is_oldest_season": is_oldest_season_ep,
+            "season.days_since_watched_this_or_earlier": _days_since_watched_this_or_earlier(
+                series, season.season_number, now
+            ),
             **_sonarr_season_context(
                 _sonarr_resolver, series.id, season.season_number, now
             ),
@@ -4058,6 +4068,30 @@ def _effective_last_viewed(
     if last_viewed_at and added_at and added_at > last_viewed_at:
         return None
     return last_viewed_at
+
+
+def _days_since_watched_this_or_earlier(
+    series: Series, season_number: int, now: datetime
+) -> int | None:
+    """Return days since the latest watch in this or any earlier regular season.
+
+    Seasons are ordered by number and specials are ignored. Each season's watch
+    time is already merged across users and media servers, and one from before
+    the season's current copy was added does not count. None means none of
+    these seasons has been watched.
+    """
+    if season_number <= 0:
+        return None
+    latest = max(
+        (
+            last_viewed
+            for s in series.seasons or []
+            if 0 < s.season_number <= season_number
+            and (last_viewed := _effective_last_viewed(s.last_viewed_at, s.added_at))
+        ),
+        default=None,
+    )
+    return _days_between(latest, now)
 
 
 def _never_watched(

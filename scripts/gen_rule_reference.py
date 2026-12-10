@@ -118,6 +118,7 @@ VALUE_NOTES: dict[str, str] = {
     "playback_history.last_completed_at": "latest explicit completion; episode completion for TV targets",
     "playback.fully_watched_usernames": "install-specific usernames",
     "season.partial_viewer_usernames": "usernames with some but not all episodes of this or an earlier regular season watched; `not_exists` is portable",
+    "season.days_since_watched_this_or_earlier": "latest watch across regular seasons up to this one; missing if none watched",
     "favorites.usernames": "install-specific usernames",
     "audio.languages": "ISO 639 codes, e.g. `eng`",
     "subtitle.languages": "ISO 639 codes, e.g. `eng`",
