@@ -117,6 +117,7 @@ export enum SettingsTab {
   Plex = "plex",
   Radarr = "radarr",
   Sonarr = "sonarr",
+  Scryer = "scryer",
   Seerr = "seerr",
   Tautulli = "tautulli",
   Tracearr = "tracearr",

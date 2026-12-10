@@ -89,6 +89,7 @@
   const serviceTabs = [
     SettingsTab.Radarr,
     SettingsTab.Sonarr,
+    SettingsTab.Scryer,
     SettingsTab.Seerr,
     SettingsTab.Tautulli,
     SettingsTab.Tracearr,
@@ -169,6 +170,15 @@
           baseUrlPlaceholder: "e.g. http://localhost:5055",
           adminOnly: true,
           showExternalUrl: true,
+        },
+        {
+          id: SettingsTab.Scryer,
+          label: "Scryer",
+          icon: Server,
+          desc: "Test read-only access to your Scryer version and library list. Create an API key in Scryer under Profile → API keys.",
+          baseUrlPlaceholder: "e.g. http://localhost:8080",
+          adminOnly: true,
+          lockName: true,
         },
         {
           id: SettingsTab.Tautulli,
@@ -308,9 +318,15 @@
   let metadataProviderStatusLoading = $state(false);
   let metadataProviderStatusError = $state<string | null>(null);
   type TestStatus = "idle" | "loading" | "success" | "error";
+  type ScryerConnection = {
+    version: string;
+    libraries: { id: string; name: string; facet: string }[];
+  };
+  let scryerConnection = $state<ScryerConnection | null>(null);
   let serviceTestStatus = $state<Record<SettingsTab, TestStatus>>({
     [SettingsTab.Radarr]: "idle",
     [SettingsTab.Sonarr]: "idle",
+    [SettingsTab.Scryer]: "idle",
     [SettingsTab.Seerr]: "idle",
     [SettingsTab.Tautulli]: "idle",
     [SettingsTab.Tracearr]: "idle",
@@ -355,6 +371,7 @@
   let serviceState = $state<Record<string, ServiceState>>({
     [SettingsTab.Radarr]: emptyServiceState(SettingsTab.Radarr),
     [SettingsTab.Sonarr]: emptyServiceState(SettingsTab.Sonarr),
+    [SettingsTab.Scryer]: emptyServiceState(SettingsTab.Scryer),
     [SettingsTab.Seerr]: emptyServiceState(SettingsTab.Seerr),
     [SettingsTab.Tautulli]: emptyServiceState(SettingsTab.Tautulli),
     [SettingsTab.Tracearr]: emptyServiceState(SettingsTab.Tracearr),
@@ -533,6 +550,10 @@
           removed_requester_mappings?: number;
         };
       } = await delete_api(`/api/settings/service/${current.id}`);
+      if (serviceId === SettingsTab.Scryer) {
+        scryerConnection = null;
+        serviceTestStatus[SettingsTab.Scryer] = "idle";
+      }
       arrInstances[serviceId] = (arrInstances[serviceId] ?? []).filter(
         (x) => x.id !== current.id,
       );
@@ -611,10 +632,11 @@
     await performDeleteArrInstance(intent.serviceId);
   };
 
-  // handler for service config changes (radarr/sonarr/seerr only)
+  // Clear a connection result when the configuration changes.
   const handleServiceChange = (event: CustomEvent) => {
     const { field, value } = event.detail;
     serviceTestStatus[activeTab] = "idle";
+    if (activeTab === SettingsTab.Scryer) scryerConnection = null;
     if (
       activeTab === SettingsTab.Tracearr &&
       (field === "baseUrl" || field === "apiKey")
@@ -750,6 +772,7 @@
     testingService = true;
     serviceTestStatus[serviceId as SettingsTab] = "loading";
     const config = serviceState[serviceId as SettingsTab].config;
+    if (serviceId === SettingsTab.Scryer) scryerConnection = null;
     const baseUrl = serviceBaseUrl(serviceId, config.baseUrl).replace(
       /\/+$/,
       "",
@@ -764,18 +787,27 @@
         base_url: baseUrl,
       };
       if (config.apiKey) payload.api_key = config.apiKey;
-      const response: boolean = await post_api(
+      const response = await post_api<{ data: { scryer?: ScryerConnection } }>(
         "/api/settings/test/service",
         payload,
       );
       if (!response) {
         throw new Error("Connection test failed");
       }
+      if (serviceId === SettingsTab.Scryer) {
+        if (serviceTestStatus[SettingsTab.Scryer] !== "loading") return;
+        scryerConnection = response.data.scryer ?? null;
+      }
       serviceTestStatus[serviceId as SettingsTab] = "success";
       if (isMetadataProviderTab(serviceId)) {
         await loadMetadataProviderStatus();
       }
     } catch (err: any) {
+      if (
+        serviceId === SettingsTab.Scryer &&
+        serviceTestStatus[SettingsTab.Scryer] !== "loading"
+      )
+        return;
       serviceTestStatus[serviceId as SettingsTab] = "error";
       toast.error(
         `Connection test for ${serviceDisplayName(serviceId)} failed: ${err.message}`,
@@ -1137,6 +1169,26 @@
               extraSettings={serviceState[activeTab].config.extraSettings ?? {}}
               onchange={handleServiceChange}
             />
+            {#if activeTab === SettingsTab.Scryer}
+              <div role="status" class="mt-4 space-y-1 text-sm">
+                {#if scryerConnection}
+                  <p>Scryer {scryerConnection.version}</p>
+                  {#if scryerConnection.libraries.length}
+                    <ul class="list-disc pl-5">
+                      {#each scryerConnection.libraries as library (library.id)}
+                        <li>
+                          {library.name} ({toTitleCase(
+                            library.facet.toLowerCase(),
+                          )})
+                        </li>
+                      {/each}
+                    </ul>
+                  {:else}
+                    <p>This API key can see zero libraries.</p>
+                  {/if}
+                {/if}
+              </div>
+            {/if}
             {#if activeTab === SettingsTab.Tautulli}
               <div class="mt-5 space-y-2">
                 <label for="tautulli-plex-server" class="text-sm font-medium">
