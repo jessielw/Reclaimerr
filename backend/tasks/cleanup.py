@@ -12954,6 +12954,8 @@ async def _delete_series_candidates(
 async def _delete_season_candidates(
     restrict_to_ids: frozenset[int] | None = None,
     approved_by: str = "system",
+    *,
+    pressure_dispatch: _PressureDispatch | None = None,
 ) -> int:
     """Delete season-level candidates.  Tries Sonarr first; falls back to media server.
 
@@ -13074,6 +13076,8 @@ async def _delete_season_candidates(
             candidate, season_rules_by_id, default_arr_delete_behavior
         )
 
+        if pressure_dispatch is not None and cand_arr_action != "delete":
+            raise PressureUnavailable("Pressure cleanup only deletes files")
         finalize_season_action = cand_arr_action in SEASON_FINALIZATION_ACTIONS
         monitoring_attributes: dict[str, str] = {}
 
@@ -13123,6 +13127,8 @@ async def _delete_season_candidates(
         # copy's files (e.g. HD when UHD was targeted) would be the wrong copy.
         if proven_ref_ids:
             ordered_refs = [ref for ref in ordered_refs if ref.id in proven_ref_ids]
+        if pressure_dispatch is not None:
+            ordered_refs = _pressure_target_refs(ordered_refs, pressure_dispatch)
         last_sonarr_error: str | None = None
         # Tracks whether Sonarr positively confirmed there is nothing left to
         # remove. Any ref we could not ask, or that errored, voids the proof.
@@ -13142,6 +13148,8 @@ async def _delete_season_candidates(
             except PlaybackDeferred:
                 raise
             except Exception as e:
+                if pressure_dispatch is not None:
+                    raise
                 season_state_unverified = True
                 last_sonarr_error = describe_exception(e)
                 LOG.warning(
@@ -13171,6 +13179,9 @@ async def _delete_season_candidates(
                 continue
 
             try:
+                if pressure_dispatch is not None:
+                    # check before unmonitoring, not just before the first delete
+                    await _verify_pressure_dispatch(pressure_dispatch)
                 if finalize_season_action:
                     await ref_client.prepare_season_removal(
                         ref.arr_series_id, season_number
@@ -13182,9 +13193,11 @@ async def _delete_season_candidates(
                 LOG.debug(
                     f"Unmonitored '{series_obj.title}' S{season_number:02d} in Sonarr"
                 )
-            except PlaybackDeferred:
+            except (PlaybackDeferred, _PressureDispatchAborted):
                 raise
             except Exception as e:
+                if pressure_dispatch is not None:
+                    raise
                 season_state_unverified = True
                 last_sonarr_error = describe_exception(e)
                 LOG.warning(
@@ -13259,9 +13272,17 @@ async def _delete_season_candidates(
                     )
             if cand_arr_action != "unmonitor" or season_folder is None:
                 try:
-                    await ref_client.delete_season_files(
-                        ref.arr_series_id, season_number
-                    )
+                    if pressure_dispatch is not None:
+                        await _delete_pressure_episode_files(
+                            pressure_dispatch,
+                            ref_client,
+                            ref.service_config_id,
+                            ref.arr_series_id,
+                        )
+                    else:
+                        await ref_client.delete_season_files(
+                            ref.arr_series_id, season_number
+                        )
                     deleted_via_sonarr = True
                     LOG.info(
                         f"Deleted '{series_obj.title}' S{season_number:02d} "
@@ -13270,6 +13291,8 @@ async def _delete_season_candidates(
                 except PlaybackDeferred:
                     raise
                 except Exception as e:
+                    if pressure_dispatch is not None:
+                        raise
                     last_sonarr_error = describe_exception(e)
                     LOG.warning(
                         f"Sonarr file deletion failed for '{series_obj.title}' "
@@ -13279,6 +13302,11 @@ async def _delete_season_candidates(
             if deleted_via_sonarr or finalize_season_action:
                 # Once removal starts, never switch to a different physical copy.
                 break
+
+        if pressure_dispatch is not None and not deleted_via_sonarr:
+            raise PressureUnavailable(
+                last_sonarr_error or "Sonarr could not delete the season's files"
+            )
 
         # The files were already removed (an earlier run, or by hand) and the
         # media server still lists the season, so the scan re-flagged it. There
@@ -13594,6 +13622,8 @@ async def _delete_season_candidates(
 async def _delete_episode_candidates(
     restrict_to_ids: frozenset[int] | None = None,
     approved_by: str = "system",
+    *,
+    pressure_dispatch: _PressureDispatch | None = None,
 ) -> int:
     """Delete episode level candidates via Sonarr (delete_episode_file / unmonitor_episode).
 
@@ -13721,6 +13751,8 @@ async def _delete_episode_candidates(
         cand_arr_action = _get_arr_action(
             candidate, episode_rules_by_id, default_arr_delete_behavior
         )
+        if pressure_dispatch is not None and cand_arr_action != "delete":
+            raise PressureUnavailable("Pressure cleanup only deletes files")
         if cand_arr_action != "unmonitor_only":
             async with async_db() as db:
                 file_peers = await _episode_file_peers(db, [series_obj.id])
@@ -13781,6 +13813,8 @@ async def _delete_episode_candidates(
         # (e.g. HD when UHD was targeted) if the matched one has nothing left.
         if proven_ref_ids:
             ordered_refs = [ref for ref in ordered_refs if ref.id in proven_ref_ids]
+        if pressure_dispatch is not None:
+            ordered_refs = _pressure_target_refs(ordered_refs, pressure_dispatch)
 
         for ref in ordered_refs:
             ref_client = service_manager.get_sonarr(ref.service_config_id)
@@ -13794,6 +13828,8 @@ async def _delete_episode_candidates(
             except PlaybackDeferred:
                 raise
             except Exception as e:
+                if pressure_dispatch is not None:
+                    raise
                 episode_state_unverified = True
                 last_sonarr_error = describe_exception(e)
                 LOG.warning(
@@ -13849,7 +13885,20 @@ async def _delete_episode_candidates(
                 if cand_arr_action in UNMONITOR_LIKE_ARR_ACTIONS and sonarr_ep_id:
                     await ref_client.unmonitor_episode(sonarr_ep_id)
                     LOG.debug(f"Unmonitored '{series_obj.title}' {ep_label} in Sonarr")
-                if cand_arr_action != "unmonitor_only":
+                if pressure_dispatch is not None:
+                    if [file.id for file in pressure_dispatch.target.files] != [
+                        sonarr_ep_file_id
+                    ]:
+                        raise PressureUnavailable(
+                            "The episode's Sonarr file changed before deletion"
+                        )
+                    await _delete_pressure_episode_files(
+                        pressure_dispatch,
+                        ref_client,
+                        ref.service_config_id,
+                        ref.arr_series_id,
+                    )
+                elif cand_arr_action != "unmonitor_only":
                     await ref_client.delete_episode_file(sonarr_ep_file_id)
                 deleted_via_sonarr = True
                 sonarr_ref_id = ref.arr_series_id
@@ -13866,9 +13915,11 @@ async def _delete_episode_candidates(
                         f" (file_id={sonarr_ep_file_id})"
                     )
                 break
-            except PlaybackDeferred:
+            except (PlaybackDeferred, _PressureDispatchAborted):
                 raise
             except Exception as e:
+                if pressure_dispatch is not None:
+                    raise
                 episode_state_unverified = True
                 last_sonarr_error = describe_exception(e)
                 LOG.warning(
@@ -13876,6 +13927,10 @@ async def _delete_episode_candidates(
                     f"'{series_obj.title}' {ep_label}: {e}"
                 )
 
+        if pressure_dispatch is not None and not deleted_via_sonarr:
+            raise PressureUnavailable(
+                last_sonarr_error or "Sonarr could not delete the episode's file"
+            )
         if last_sonarr_error == SHARED_EPISODE_FILE_ERROR:
             await _mark_candidate_delete_failure(candidate.id, last_sonarr_error)
             continue
@@ -15463,6 +15518,18 @@ async def _delete_verified_pressure_target(
             before_delete=partial(_verify_pressure_dispatch, dispatch),
             verify_removed=target.verify_removed,
         )
+    elif target.episode_id is not None:
+        deleted = await _delete_episode_candidates(
+            frozenset(candidate_ids),
+            approved_by=approved_by,
+            pressure_dispatch=dispatch,
+        )
+    elif target.season_id is not None:
+        deleted = await _delete_season_candidates(
+            frozenset(candidate_ids),
+            approved_by=approved_by,
+            pressure_dispatch=dispatch,
+        )
     else:
         deleted = await _delete_series_candidates(
             frozenset(candidate_ids),
@@ -15470,6 +15537,43 @@ async def _delete_verified_pressure_target(
             pressure_dispatch=dispatch,
         )
     return deleted, 1 - deleted
+
+
+def _pressure_target_refs(
+    refs: Sequence[SeriesArrRef], dispatch: _PressureDispatch
+) -> list[SeriesArrRef]:
+    """Keep only the Sonarr entry the pressure target was planned against."""
+    route = (dispatch.target.config_id, dispatch.target.arr_id)
+    matching = [
+        ref for ref in refs if (ref.service_config_id, ref.arr_series_id) == route
+    ]
+    if not matching:
+        raise PressureUnavailable("The Sonarr route changed before deletion")
+    return matching
+
+
+async def _delete_pressure_episode_files(
+    dispatch: _PressureDispatch,
+    client: SonarrClient,
+    config_id: int,
+    arr_series_id: int,
+) -> None:
+    """Delete exactly the files a pressure season/episode target was planned with."""
+    target = dispatch.target
+    if (
+        target.client is not client
+        or target.config_id != config_id
+        or target.arr_id != arr_series_id
+    ):
+        raise PressureUnavailable("The Sonarr route changed before deletion")
+    for index, file in enumerate(target.files):
+        await client.delete_episode_file(
+            file.id,
+            before_delete=partial(
+                _verify_pressure_dispatch, dispatch, allow_stop=index == 0
+            ),
+        )
+    await target.verify_removed()
 
 
 async def _delete_specific_candidates_impl(

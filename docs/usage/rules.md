@@ -442,6 +442,39 @@ Unavailable, empty, or malformed Sonarr data is treated as unknown. Unknown valu
 
 When a series is mapped to multiple Sonarr instances, `true` wins if any instance proves it. `false` is returned only when every mapped instance successfully reports false. Otherwise the value remains unknown.
 
+### Per-Season Air State
+
+These fields describe the season a season or episode rule is looking at, whichever season that is:
+
+| Field | Meaning |
+| --- | --- |
+| Season has finale | An episode of this season has a `season` or `series` finale tag |
+| Season has unaired episodes | An episode of this season airs later, or has no air date yet |
+| Season finished airing | The season's finale has aired and none of its episodes are still to air |
+| Days since season finale aired | Days since this season's finale aired; missing until it has |
+| Days since season's last episode aired | Days since the most recent aired episode of this season |
+| Is oldest available season | This is the lowest-numbered regular season still in the library |
+
+The Sonarr fields read the series' full Sonarr episode list, one request per series, only when an enabled rule uses them. Episode monitoring, file status, and watch history are not considered. When a series is in more than one Sonarr instance, their episodes are combined, so a season stays unfinished while any instance still lists an unaired episode. If Sonarr cannot return a series' episodes, the values are unknown and existing automated protections for that rule and series are kept.
+
+`Is oldest available season` uses the seasons in your library, not every season Sonarr knows about, and ignores season 0. Deleting that season makes the next one the oldest, so seasons are removed in order without gaps.
+
+Typical rules:
+
+```text
+Season finished airing is false                              (protect)
+```
+
+```text
+Season finished airing is true
+Days since season finale aired > 90                          (candidate)
+```
+
+```text
+Is oldest available season is true
+Season fully watched is true                                 (candidate)
+```
+
 ### Targeting One Copy Of A Series
 
 If you keep the same series twice - an HD copy and a UHD copy - both share one set of season records, so season fields such as size, path, resolution, and HDR describe whichever copy your main media server reported, not the copy you had in mind. A condition like `video.height is 2160` therefore cannot reliably single out the UHD copy.

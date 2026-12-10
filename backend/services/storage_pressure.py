@@ -122,7 +122,7 @@ def pressure_policy(settings: GeneralSettings | None) -> StoragePressurePolicy |
 def supported_pressure_rule(rule: ReclaimRule) -> bool:
     action = rule.action or {}
     return (
-        normalize_rule_target(rule) in {"movie_version", "series"}
+        normalize_rule_target(rule) in {"movie_version", "series", "season", "episode"}
         and normalize_rule_outcome(rule) == "candidate"
         and action.get("auto_delete_enabled") is True
         and action.get("arr_action", "delete") == "delete"
@@ -255,19 +255,32 @@ class PressureTarget:
     files: tuple[PressureFile, ...]
     client: RadarrClient | SonarrClient
     library_name: str | None = None
+    # set for a season or episode target; files then hold only that part
+    season_id: int | None = None
+    episode_id: int | None = None
 
     @property
     def imported_at(self) -> datetime:
         return max(file.imported_at for file in self.files)
 
+    @property
+    def scope(self) -> str:
+        if self.movie_version_id:
+            return "movie_version"
+        if self.episode_id:
+            return "episode"
+        if self.season_id:
+            return "season"
+        return "series"
+
     def preview(self) -> dict[str, Any]:
         return {
             "candidate_id": self.candidate_id,
-            "scope": "movie_version" if self.movie_version_id else "series",
+            "scope": self.scope,
             "title": self.title,
             "library_name": self.library_name,
             "file_name": self.files[0].path.replace("\\", "/").rsplit("/", 1)[-1]
-            if self.movie_version_id
+            if self.movie_version_id or self.episode_id
             else None,
             "imported_at": self.imported_at.isoformat(),
             "estimated_bytes": sum(file.size for file in self.files),
@@ -400,7 +413,9 @@ async def plan_pressure_target(
             )
         ).all()
     else:
-        if candidate.season_id or candidate.episode_id or not candidate.series_id:
+        if not candidate.series_id or (
+            candidate.episode_id is not None and candidate.season_id is None
+        ):
             return None
         series = await db.get(Series, candidate.series_id)
         if series is None or series.removed_at:
@@ -483,7 +498,7 @@ async def plan_pressure_target(
     if version is None:
         if len(refs) != 1:
             raise PressureUnavailable(
-                "A whole series requires one unambiguous Sonarr entry"
+                "A show target requires one unambiguous Sonarr entry"
             )
         return await _plan_series(
             db,
@@ -570,9 +585,7 @@ async def _plan_series(
     owner: MediaIdentityOwnership,
 ) -> PressureTarget:
     if len(routes) != 1:
-        raise PressureUnavailable(
-            "A whole series requires one unambiguous Sonarr entry"
-        )
+        raise PressureUnavailable("A show target requires one unambiguous Sonarr entry")
     config_id, arr_id = routes[0]
     if allowed_configs is not None and config_id not in allowed_configs:
         raise PressureUnavailable(
@@ -582,14 +595,20 @@ async def _plan_series(
     assert isinstance(client, SonarrClient)
     inventory = await target_inventory(db, candidate)
     if not inventory["files"] or inventory["unidentified_files"]:
-        raise PressureUnavailable("The series has an incomplete media-server inventory")
+        raise PressureUnavailable("The target has an incomplete media-server inventory")
+    raw_files = await client.get_episode_files(arr_id, strict=True)
+    if candidate.season_id is not None:
+        raw_files, label = await _season_or_episode_files(
+            db, candidate, client, arr_id, raw_files
+        )
+        title = f"{title} {label}"
     files = tuple(
         sorted(
             (
                 _pressure_file(
                     raw, policy.source, disk, Service.SONARR, config_id, mappings
                 )
-                for raw in await client.get_episode_files(arr_id, strict=True)
+                for raw in raw_files
             ),
             key=lambda file: file.id,
         )
@@ -625,7 +644,7 @@ async def _plan_series(
             )
         matched_file_ids.update(matches)
     if matched_file_ids != {file.id for file in files}:
-        raise PressureUnavailable("Sonarr reports files outside the series inventory")
+        raise PressureUnavailable("Sonarr reports files outside the target inventory")
     return PressureTarget(
         candidate.id,
         series_id,
@@ -636,4 +655,47 @@ async def _plan_series(
         arr_id,
         files,
         client,
+        season_id=candidate.season_id,
+        episode_id=candidate.episode_id,
     )
+
+
+async def _season_or_episode_files(
+    db: AsyncSession,
+    candidate: ReclaimCandidate,
+    client: SonarrClient,
+    arr_id: int,
+    raw_files: list[dict[str, object]],
+) -> tuple[list[dict[str, object]], str]:
+    """Narrow a series' Sonarr files to the candidate's season or episode."""
+    season = await db.get(Season, candidate.season_id)
+    if season is None or season.series_id != candidate.series_id:
+        raise PressureUnavailable("The season no longer belongs to the series")
+    label = f"S{season.season_number:02d}"
+    if candidate.episode_id is None:
+        return [
+            raw
+            for raw in raw_files
+            if as_int(raw.get("seasonNumber")) == season.season_number
+        ], label
+    episode = await db.get(Episode, candidate.episode_id)
+    if episode is None or episode.season_id != season.id:
+        raise PressureUnavailable("The episode no longer belongs to the season")
+    sonarr_episodes = await client.get_episodes(arr_id)
+    file_ids = {
+        as_int(item.get("episodeFileId"))
+        for item in sonarr_episodes
+        if as_int(item.get("seasonNumber")) == season.season_number
+        and as_int(item.get("episodeNumber")) == episode.episode_number
+    }
+    if len(file_ids) != 1 or not (file_id := file_ids.pop()) or file_id <= 0:
+        raise PressureUnavailable("The episode did not resolve to one Sonarr file")
+    # deleting a multi-episode file would take its other episodes with it
+    sharing = [
+        item for item in sonarr_episodes if as_int(item.get("episodeFileId")) == file_id
+    ]
+    if len(sharing) != 1:
+        raise PressureUnavailable("The episode's file also holds other episodes")
+    return [
+        raw for raw in raw_files if as_int(raw.get("id")) == file_id
+    ], f"{label}E{episode.episode_number:02d}"

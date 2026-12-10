@@ -464,10 +464,10 @@
             <fieldset class="space-y-1">
               <legend class="text-sm font-medium">Cleanup rules</legend>
               <p class="text-xs text-muted-foreground">
-                Select automatic movie-version or whole-series Delete rules with
-                no disk-space conditions. Selected rules stay out of ordinary
-                scheduled cleanup, including while paused. Deselecting a rule
-                returns it to ordinary cleanup.
+                Select automatic movie-version, series, season, or episode
+                Delete rules with no disk-space conditions. Selected rules stay
+                out of ordinary scheduled cleanup, including while paused.
+                Deselecting a rule returns it to ordinary cleanup.
               </p>
               {#each rules as rule (rule.id)}
                 <label class="flex items-center gap-2 py-1 text-sm">

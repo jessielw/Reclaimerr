@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Season and episode rules have per-season air conditions from Sonarr: **Season has finale**, **Season has unaired episodes**, **Season finished airing**, **Days since season finale aired**, and **Days since season's last episode aired**. They describe the target's own season, not just the latest one, so a rule can protect a season until it finishes and give viewers a grace period after its finale. An episode without an air date counts as unaired. When Sonarr cannot return a series' episodes, protect rules that use these fields keep their existing protections. (#575)
 - **Is oldest available season** matches the lowest-numbered regular season still in the library (specials excluded), for deleting seasons in order without leaving gaps. (#575)
+- Disk-pressure cleanup accepts season and episode Delete rules. A season target unmonitors the season and deletes only that season's Sonarr files, one at a time with the same checks as whole series; the series stays in Sonarr while other seasons have files. An episode target deletes its one file and is skipped when that file also holds other episodes. Both need a single Sonarr entry and matching media-server and Sonarr inventories. (#575)
 
 ### Changed
 
