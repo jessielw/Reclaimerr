@@ -977,6 +977,7 @@ def test_episode_pressure_deletes_one_unshared_file(monkeypatch, policy, shared)
             assert [
                 request.args for request in client.delete_episode_file.await_args_list
             ] == [(2,)]
+            client.unmonitor_episode.assert_awaited_once_with(102)
             client.delete_series.assert_not_awaited()
         finally:
             await engine.dispose()

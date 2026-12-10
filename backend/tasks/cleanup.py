@@ -13892,6 +13892,11 @@ async def _delete_episode_candidates(
                         raise PressureUnavailable(
                             "The episode's Sonarr file changed before deletion"
                         )
+                    # unmonitor like a season target so Sonarr does not grab it
+                    # again; check before unmonitoring, not just before the delete
+                    await _verify_pressure_dispatch(pressure_dispatch)
+                    if sonarr_ep_id:
+                        await ref_client.unmonitor_episode(sonarr_ep_id)
                     await _delete_pressure_episode_files(
                         pressure_dispatch,
                         ref_client,
