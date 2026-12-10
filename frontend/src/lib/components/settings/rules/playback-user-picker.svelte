@@ -11,17 +11,28 @@
     source_services: string[];
     /** Other keys this person's playback is recorded under. */
     aliases?: string[];
+    /** Favorites source only: how many items this user favorited. */
+    favorites_count?: number;
+  }
+
+  interface FavoritesUserOption {
+    username: string;
+    favorites_count: number;
+    sources: string[];
   }
 
   interface Props {
     open?: boolean;
     initialSelectedUsernames?: string[];
+    /** Which user list to offer: playback history or favorites/watchlists. */
+    source?: "playback" | "favorites";
     onApply: (usernames: string[]) => void;
   }
 
   let {
     open = $bindable(false),
     initialSelectedUsernames = [],
+    source = "playback",
     onApply,
   }: Props = $props();
 
@@ -46,11 +57,26 @@
     loading = true;
     error = null;
     try {
-      users = await get_api<PlaybackUserOption[]>(
-        "/api/rules/playback-users?limit=500",
-      );
+      users =
+        source === "favorites"
+          ? (
+              await get_api<FavoritesUserOption[]>(
+                "/api/settings/general/favorites-users",
+              )
+            ).map((user) => ({
+              username: user.username,
+              source_services: user.sources,
+              favorites_count: user.favorites_count,
+            }))
+          : await get_api<PlaybackUserOption[]>(
+              "/api/rules/playback-users?limit=500",
+            );
     } catch (e: any) {
-      error = e.message ?? "Failed to load playback users.";
+      error =
+        e.message ??
+        (source === "favorites"
+          ? "Failed to load favorites users."
+          : "Failed to load playback users.");
       users = [];
     } finally {
       loading = false;
@@ -112,11 +138,19 @@
     onInteractOutside={(event) => event.preventDefault()}
   >
     <Dialog.Header class="px-6 pt-5 pb-3 shrink-0 border-b border-border">
-      <Dialog.Title>Select Playback Users</Dialog.Title>
-      <Dialog.Description>
-        Select usernames resolved from retained playback history. Manually typed
-        usernames are preserved.
-      </Dialog.Description>
+      {#if source === "favorites"}
+        <Dialog.Title>Select Favorites Users</Dialog.Title>
+        <Dialog.Description>
+          Select media-server users whose favorites or Plex watchlists are
+          imported. Manually typed usernames are preserved.
+        </Dialog.Description>
+      {:else}
+        <Dialog.Title>Select Playback Users</Dialog.Title>
+        <Dialog.Description>
+          Select usernames resolved from retained playback history. Manually
+          typed usernames are preserved.
+        </Dialog.Description>
+      {/if}
     </Dialog.Header>
 
     <div class="flex-1 overflow-y-auto px-6 py-4 space-y-4 min-h-0">
@@ -134,9 +168,15 @@
           <p class="p-3 text-sm text-destructive">{error}</p>
         {:else if users.length === 0}
           <div class="p-3 space-y-1 text-muted-foreground">
-            <p class="text-sm">No resolved playback users found.</p>
+            <p class="text-sm">
+              {source === "favorites"
+                ? "No media-server users found."
+                : "No resolved playback users found."}
+            </p>
             <p class="text-xs">
-              Refresh playback data or enter usernames manually in the rule.
+              {source === "favorites"
+                ? "Check your media server connection or enter usernames manually in the rule."
+                : "Refresh playback data or enter usernames manually in the rule."}
             </p>
           </div>
         {:else if filteredUsers.length === 0}
@@ -166,6 +206,12 @@
                   </p>
                   <p class="text-xs text-muted-foreground">
                     {user.source_services.join(", ")}
+                    {#if user.favorites_count !== undefined}
+                      · {user.favorites_count} favorite{user.favorites_count ===
+                      1
+                        ? ""
+                        : "s"}
+                    {/if}
                     {#if user.aliases?.length}
                       · also recorded as {user.aliases.join(", ")}
                     {/if}

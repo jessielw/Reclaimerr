@@ -586,7 +586,11 @@ export interface RulePreset {
   prerequisites: string[];
   required_services: ("sonarr" | "seerr")[];
   target_scopes: NonNullable<RuleDraft["target_scope"]>[];
-  required_inputs: ("library.id" | "playback.fully_watched_usernames")[];
+  required_inputs: (
+    | "library.id"
+    | "playback.fully_watched_usernames"
+    | "favorites.watched_by_each_user"
+  )[];
   rule: RuleDraft;
 }
 

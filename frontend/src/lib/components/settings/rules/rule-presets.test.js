@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createPresetDraft } from "./rule-presets.js";
+import {
+  createPresetDraft,
+  favoriterWatchedGroup,
+  MAX_FAVORITER_GROUPS,
+} from "./rule-presets.js";
 
 /** @type {import('$lib/types/shared').MediaType} */
 const SERIES = /** @type {import('$lib/types/shared').MediaType} */ ("series");
@@ -207,4 +211,108 @@ test("missing integrations block drafts without dropping conditions", () => {
     assert.equal(draft.definition?.root.children.length, 3);
     assert.deepEqual(preset, original);
   }
+});
+
+/** @returns {import('$lib/types/shared').RulePreset} */
+const favoriterTemplate = () => {
+  const preset = template();
+  preset.required_inputs = ["library.id", "favorites.watched_by_each_user"];
+  preset.target_scopes = ["movie_version", "series"];
+  preset.rule.target_scope = "movie_version";
+  preset.rule.media_type = MOVIE;
+  assert.ok(preset.rule.definition);
+  preset.rule.definition.root.children = [
+    {
+      type: "condition",
+      field: "library.id",
+      operator: "contains_any",
+      value: [],
+    },
+    {
+      type: "condition",
+      field: "favorites.usernames",
+      operator: "exists",
+      value: null,
+    },
+  ];
+  return preset;
+};
+const favoriterInputs = () => ({
+  ...inputs(),
+  libraryIds: ["movies"],
+  usernames: ["alice", "bob"],
+  users: [],
+  favoriteUsers: [{ username: "alice" }, { username: "bob" }],
+});
+
+test("favoriter preset appends one didn't-favorite-or-finished group per user", () => {
+  const preset = favoriterTemplate();
+  const original = structuredClone(preset);
+  const draft = createPresetDraft(preset, favoriterInputs());
+  assert.ok(draft.definition);
+  const children = draft.definition.root.children;
+  assert.equal(children.length, 4);
+  assert.deepEqual(children.slice(2), [
+    favoriterWatchedGroup("alice"),
+    favoriterWatchedGroup("bob"),
+  ]);
+  const group = children[2];
+  assert.equal(group.type, "group");
+  if (group.type !== "group") throw new Error("Expected a group");
+  assert.equal(group.op, "or");
+  assert.deepEqual(
+    group.children.map((node) =>
+      node.type === "condition" ? [node.field, node.operator, node.value] : [],
+    ),
+    [
+      ["favorites.usernames", "not_contains_any", ["alice"]],
+      ["playback.fully_watched_usernames", "contains_any", ["alice"]],
+    ],
+  );
+  // the catalog template never gains the bound groups
+  assert.deepEqual(preset, original);
+});
+
+test("favoriter preset requires known favorites users within the group limit", () => {
+  for (const usernames of [[], ["unknown"], ["alice", "unknown"]]) {
+    assert.throws(
+      () =>
+        createPresetDraft(favoriterTemplate(), {
+          ...favoriterInputs(),
+          usernames,
+        }),
+      /favorites/,
+    );
+  }
+  assert.throws(
+    () =>
+      createPresetDraft(favoriterTemplate(), {
+        ...favoriterInputs(),
+        favoriteUsers: undefined,
+      }),
+    /favorites/,
+  );
+  const many = Array.from(
+    { length: MAX_FAVORITER_GROUPS + 1 },
+    (_, i) => `user${i}`,
+  );
+  assert.throws(
+    () =>
+      createPresetDraft(favoriterTemplate(), {
+        ...favoriterInputs(),
+        usernames: many,
+        favoriteUsers: many.map((username) => ({ username })),
+      }),
+    /at most/,
+  );
+  const draft = createPresetDraft(favoriterTemplate(), {
+    ...favoriterInputs(),
+    usernames: many.slice(0, MAX_FAVORITER_GROUPS),
+    favoriteUsers: many.map((username) => ({ username })),
+  });
+  assert.equal(
+    draft.definition?.root.children.filter((node) => node.type === "group")
+      .length,
+    MAX_FAVORITER_GROUPS,
+  );
 });

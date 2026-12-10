@@ -42,11 +42,39 @@ from backend.services.rule_presets import rule_presets
 def _draft(preset_id):
     preset = next(p for p in rule_presets() if p.id == preset_id)
     for node in preset.rule.definition["root"]["children"]:
+        if node["type"] != "condition":
+            continue
         if node["field"] == "library.id":
             node["value"] = ["library"]
         elif node["field"] == "playback.fully_watched_usernames":
             node["value"] = ["alice", "bob"]
+    if "favorites.watched_by_each_user" in preset.required_inputs:
+        # Mirrors the editor's binding in frontend rule-presets.js.
+        preset.rule.definition["root"]["children"].extend(
+            _favoriter_group(name) for name in ("alice", "bob")
+        )
     return preset.rule
+
+
+def _favoriter_group(name):
+    return {
+        "type": "group",
+        "op": "or",
+        "children": [
+            {
+                "type": "condition",
+                "field": "favorites.usernames",
+                "operator": "not_contains_any",
+                "value": [name],
+            },
+            {
+                "type": "condition",
+                "field": "playback.fully_watched_usernames",
+                "operator": "contains_any",
+                "value": [name],
+            },
+        ],
+    }
 
 
 def _rule(preset_id):
@@ -242,7 +270,7 @@ def test_catalog_does_not_save_and_saved_rules_use_normal_edit_and_import():
         )
         async with sessions() as db:
             catalog = await get_rule_presets(admin)
-            assert len({p.id for p in catalog}) == 11
+            assert len({p.id for p in catalog}) == 12
             assert all(p.version == 1 for p in catalog)
             # Catalog browsing and preparing/canceling a draft have no writes.
             draft = _draft("old-unwatched-movies")
@@ -500,3 +528,61 @@ def test_disk_pressure_requires_low_disk_old_copy_and_no_viewing(
         )
     finally:
         DiskStatsResolver._ctx.reset(token)
+
+
+@pytest.mark.parametrize(
+    "favoriters,completed,expected",
+    [
+        # every favoriter finished it
+        (["alice"], ["alice"], True),
+        (["alice", "bob"], ["alice", "bob"], True),
+        # a favoriter still has to watch it
+        (["alice", "bob"], ["alice"], False),
+        (["alice"], [], False),
+        # someone outside the chosen users finishing it does not count
+        (["alice"], ["carol"], False),
+        # a non-favoriter's progress is irrelevant
+        (["alice"], ["alice", "carol"], True),
+        # nobody favorited it: not this rule's job
+        ([], ["alice"], False),
+        # unknown favorites or unknown completion never match
+        (None, ["alice"], False),
+        (["alice"], None, False),
+    ],
+)
+@pytest.mark.parametrize("scope", ["movie_version", "series"])
+def test_favorites_watched_by_everyone_who_favorited(
+    scope, favoriters, completed, expected
+):
+    favorites = (
+        {(MediaType.MOVIE, 1): favoriters, (MediaType.SERIES, 900): favoriters}
+        if favoriters is not None
+        else None
+    )
+    completion_key = (
+        ("movie_version", 1, None, None)
+        if scope == "movie_version"
+        else ("series", 900, None, None)
+    )
+    favorites_token = FavoritesRuleDataResolver._ctx.set(
+        FavoritesRuleDataResolver(favorites) if favorites is not None else None
+    )
+    completion_token = WatchCompletionResolver._ctx.set(
+        WatchCompletionResolver(
+            {completion_key: completed} if completed is not None else {}
+        )
+    )
+    try:
+        if scope == "movie_version":
+            assert _movie_match("favorites-watched-by-everyone") is expected
+        else:
+            rule = _rule("favorites-watched-by-everyone")
+            rule.target_scope = "series"
+            rule.media_type = MediaType.SERIES
+            assert (
+                evaluate_advanced_rule(rule, target_scope="series", series=_series())[0]
+                is expected
+            )
+    finally:
+        FavoritesRuleDataResolver._ctx.reset(favorites_token)
+        WatchCompletionResolver._ctx.reset(completion_token)

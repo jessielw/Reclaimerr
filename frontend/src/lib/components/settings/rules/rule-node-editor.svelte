@@ -1942,6 +1942,10 @@
   ]);
   const isPlaybackUserListInput = (c: RuleCondition) =>
     PLAYBACK_USER_LIST_FIELDS.has(c.field) && listOperators.has(c.operator);
+  // Favorite names come from the media servers, not playback history, so this
+  // field gets the same picker pointed at a different user list.
+  const isFavoritesUserListInput = (c: RuleCondition) =>
+    c.field === "favorites.usernames" && listOperators.has(c.operator);
   const valuePlaceholder = (c: RuleCondition) => {
     if (
       c.operator === "matches_any_regex" ||
@@ -2717,7 +2721,7 @@
                 <span class="hidden md:inline">Pick Users</span>
               </Button>
             {/if}
-            {#if isPlaybackUserListInput(node)}
+            {#if isPlaybackUserListInput(node) || isFavoritesUserListInput(node)}
               <Button
                 size="sm"
                 variant="secondary"
@@ -2870,9 +2874,10 @@
     />
   {/if}
 
-  {#if isPlaybackUserListInput(node)}
+  {#if isPlaybackUserListInput(node) || isFavoritesUserListInput(node)}
     <PlaybackUserPicker
       bind:open={playbackUserPickerOpen}
+      source={isFavoritesUserListInput(node) ? "favorites" : "playback"}
       initialSelectedUsernames={normalizeValueList(node.value)}
       onApply={(usernames) => applyPlaybackUsernames(node, usernames)}
     />
