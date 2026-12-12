@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `POST /api/v1/delete-requests` lets an integration with the new `delete_requests:create` token scope file a pending delete request on behalf of a linked media server user.
 
+### Fixed
+
+- Series sync no longer attaches a Sonarr entry to a second show that shares a TMDB ID with another. A TMDB match is now rejected when both sides have a TVDB ID and they differ, and the TVDB lookup finds the right show.
+
 ## [0.6.24] - 2026-12-10
 
 ### Added

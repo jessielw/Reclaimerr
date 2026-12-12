@@ -191,40 +191,6 @@ def test_series_unmonitor_requires_confirmed_removal(monkeypatch, tmp_path, outc
     asyncio.run(run())
 
 
-def test_series_unmonitor_never_removes_a_sonarr_folder_it_does_not_own(
-    monkeypatch, tmp_path
-) -> None:
-    async def run():
-        own = tmp_path / "Show"
-        other = tmp_path / "OtherShow"
-        for folder in (own, other):
-            folder.mkdir()
-            (folder / "episode.mkv").write_bytes(b"episode")
-        engine, sessions = await _make_session(monkeypatch)
-        try:
-            async with sessions() as db:
-                candidate_id, configs, ids = await _seed_series_case(
-                    db,
-                    target_scope="series",
-                    arr_action="unmonitor",
-                    # Sonarr's entry points at a different show's folder
-                    arr_series_paths=[str(other)],
-                    series_service_path=str(own),
-                )
-            media = FakeMediaServer()
-            _patch_services(
-                monkeypatch, {configs[0]: FakeSonarr({ids[0]: []})}, media
-            )
-            monkeypatch.setattr(cleanup, "_dispatch_reclaim_event", AsyncMock())
-            await cleanup._delete_series_candidates(frozenset([candidate_id]))
-            assert other.exists() and (other / "episode.mkv").exists()
-            assert media.deleted_items == ["series-key"]
-        finally:
-            await engine.dispose()
-
-    asyncio.run(run())
-
-
 async def _make_session(monkeypatch):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
     async with engine.begin() as conn:

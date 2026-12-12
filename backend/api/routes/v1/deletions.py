@@ -126,15 +126,33 @@ async def _resolve_source_item(
     db: AsyncSession, request: ExternalDeleteRequestCreate
 ) -> tuple[int, int | None]:
     """Find (media_id, movie_version_id) for a media server item, from stored refs."""
-    service = request.requester.source_service
-    config_id = request.requester.source_service_config_id
+    requester = request.requester
+    service = requester.source_service
+    config_id = requester.source_service_config_id
+    if config_id is None:
+        # Item IDs only mean something on one server, so take the server the
+        # requester's account lives on (the same links the caller matched).
+        config_ids = (
+            await db.scalars(
+                select(MediaUserIdentity.source_service_config_id)
+                .join(User, MediaUserIdentity.user_id == User.id)
+                .where(
+                    MediaUserIdentity.source_service == service,
+                    MediaUserIdentity.source_user_id == requester.source_user_id,
+                )
+                .distinct()
+            )
+        ).all()
+        if len(config_ids) != 1:
+            raise HTTPException(
+                409,
+                "This media identity is linked on several servers; "
+                "send source_service_config_id",
+            )
+        config_id = config_ids[0]
     ownership = await load_media_identity_ownership(db)
     # movie versions and series refs hold the main server's item IDs
-    use_main = (
-        bool(ownership.configs_owning_media_rows(service))
-        if config_id is None
-        else ownership.owns_media_rows(service, config_id)
-    )
+    use_main = ownership.owns_media_rows(service, config_id)
     # season and episode matches must never select a whole series
     query = select(SupplementalMediaMatch).where(
         SupplementalMediaMatch.source_service == service,
@@ -143,10 +161,7 @@ async def _resolve_source_item(
         SupplementalMediaMatch.season_id.is_(None),
         SupplementalMediaMatch.episode_id.is_(None),
     )
-    if config_id is not None:
-        query = query.where(
-            SupplementalMediaMatch.source_service_config_id == config_id
-        )
+    query = query.where(SupplementalMediaMatch.source_service_config_id == config_id)
     linked = (await db.scalars(query)).all()
 
     not_found = HTTPException(404, "Media server item not found in the synced catalog")

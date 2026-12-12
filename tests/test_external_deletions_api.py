@@ -20,15 +20,19 @@ from backend.database import get_db
 from backend.database.models import (
     ApiToken,
     BackgroundJob,
+    DeleteRequest,
     GeneralSettings,
+    MediaUserIdentity,
     MovieArrRef,
     MovieVersion,
+    ProtectedMedia,
     ReclaimCandidate,
     ScheduledDeletion,
     ServiceConfig,
     SupplementalMediaMatch,
+    User,
 )
-from backend.enums import BackgroundJobStatus, MediaType, Service
+from backend.enums import BackgroundJobStatus, MediaType, Permission, Service, UserRole
 from backend.jobs import candidate_file_ops, queue
 from backend.models.jobs import CandidateFileOpJobPayload
 from backend.services import (
@@ -701,3 +705,215 @@ async def test_queued_request_cannot_broaden_when_its_movie_version_disappears(
         detail = (await client.get(url, headers=headers)).json()
         assert detail["target_available"] is False
         assert detail["executed_at"] is None
+
+
+async def link_requester(db, user, *configs, source_user_id="u1"):
+    """Link a media server account to a user on each of the given servers."""
+    for config in configs:
+        db.add(
+            MediaUserIdentity(
+                source_service=Service.PLEX,
+                source_service_config_id=config.id,
+                source_user_id=source_user_id,
+                username=source_user_id,
+                username_normalized=source_user_id,
+                last_seen_at=datetime.now(UTC),
+                user_id=user.id,
+            )
+        )
+    await db.commit()
+
+
+async def seed_servers(db):
+    """A movie with one version on the main server, plus a linked server."""
+    user, movie, version, _, _ = await seed(db)
+    main = ServiceConfig(
+        service_type=Service.PLEX,
+        name="Main",
+        base_url="http://main",
+        api_key="key",
+        is_main=True,
+    )
+    linked = ServiceConfig(
+        service_type=Service.PLEX, name="Linked", base_url="http://linked", api_key="k"
+    )
+    db.add_all([main, linked])
+    await db.flush()
+    return user, movie, version, main, linked
+
+
+def file_request(config=None, *, source_user_id="u1", **body):
+    requester = {"source_service": "plex", "source_user_id": source_user_id}
+    if config is not None:
+        requester["source_service_config_id"] = config.id
+    return {"media_type": "movie", "tmdb_id": 987, "requester": requester, **body}
+
+
+async def filed_requests(factory):
+    async with factory() as db:
+        return (await db.scalars(select(DeleteRequest))).all()
+
+
+@pytest.mark.anyio
+async def test_filing_a_delete_request_needs_the_create_scope(monkeypatch):
+    async with api(monkeypatch) as (client, factory), factory() as db:
+        _, movie, _, main, _ = await seed_servers(db)
+        _, read = await token(db, "delete_requests:read")
+        _, manage = await token(db, "delete_requests:manage")
+        await db.commit()
+        body = file_request(main)
+        assert (await client.post(REQUESTS, json=body)).status_code == 401
+        for headers in (read, manage):
+            response = await client.post(REQUESTS, headers=headers, json=body)
+            assert response.status_code == 403, response.text
+        assert await filed_requests(factory) == []
+
+
+@pytest.mark.anyio
+async def test_filing_a_delete_request_rejects_unusable_identities(monkeypatch):
+    async with api(monkeypatch) as (client, factory), factory() as db:
+        user, _, _, main, linked = await seed_servers(db)
+        other = User(username="other", password_hash="unused", role=UserRole.ADMIN)
+        db.add(other)
+        await db.flush()
+        _, headers = await token(db, "delete_requests:create")
+        await db.commit()
+
+        async def file(body):
+            return await client.post(REQUESTS, headers=headers, json=body)
+
+        # nobody is linked to this identity
+        assert (await file(file_request(main))).status_code == 404
+        await link_requester(db, user, main)
+        await link_requester(db, other, linked)
+        # the same ID belongs to two users on two servers
+        assert (await file(file_request())).status_code == 409
+        # disabled accounts and accounts without the request permission
+        user.is_active = False
+        await db.commit()
+        assert (await file(file_request(main))).status_code == 403
+        user.is_active = True
+        user.role = UserRole.USER
+        user.permissions = [Permission.AUTO_APPROVE.value]
+        await db.commit()
+        assert (await file(file_request(main))).status_code == 403
+        assert await filed_requests(factory) == []
+
+
+@pytest.mark.anyio
+async def test_filing_a_delete_request_creates_one_pending_request(monkeypatch):
+    async with api(monkeypatch) as (client, factory), factory() as db:
+        user, movie, _, main, _ = await seed_servers(db)
+        await link_requester(db, user, main)
+        _, headers = await token(db, "delete_requests:create")
+        await db.commit()
+        body = file_request(main, reason="Nobody watches it")
+        response = await client.post(REQUESTS, headers=headers, json=body)
+        assert response.status_code == 201, response.text
+        created = response.json()
+        assert created["status"] == "pending"
+        assert created["media_id"] == movie.id
+        assert created["media_title"] == "Scheduled movie"
+        assert not {"requested_by_user_id", "requested_by", "username", "user"} & set(
+            created
+        )
+        assert "scheduler" not in response.text
+        (row,) = await filed_requests(factory)
+        assert row.requested_by_user_id == user.id and row.id == created["id"]
+
+        duplicate = await client.post(REQUESTS, headers=headers, json=body)
+        assert duplicate.status_code == 400
+        assert len(await filed_requests(factory)) == 1
+
+
+@pytest.mark.anyio
+async def test_filing_a_delete_request_refuses_protected_media(monkeypatch):
+    async with api(monkeypatch) as (client, factory), factory() as db:
+        user, movie, _, main, _ = await seed_servers(db)
+        await link_requester(db, user, main)
+        db.add(
+            ProtectedMedia(
+                media_type=MediaType.MOVIE, movie_id=movie.id, permanent=True
+            )
+        )
+        _, headers = await token(db, "delete_requests:create")
+        await db.commit()
+        response = await client.post(REQUESTS, headers=headers, json=file_request(main))
+        assert response.status_code == 400
+        assert "protected" in response.json()["detail"]
+        assert await filed_requests(factory) == []
+
+
+@pytest.mark.anyio
+async def test_filing_a_delete_request_by_server_item_id(monkeypatch):
+    async with api(monkeypatch) as (client, factory), factory() as db:
+        user, movie, version, main, _ = await seed_servers(db)
+        await link_requester(db, user, main)
+        _, headers = await token(db, "delete_requests:create")
+        await db.commit()
+
+        def by_item(item_id, config=None):
+            body = file_request(config)
+            del body["tmdb_id"]
+            return {**body, "source_item_id": item_id}
+
+        missing = await client.post(
+            REQUESTS, headers=headers, json=by_item("no-such-item", main)
+        )
+        assert missing.status_code == 404
+        assert await filed_requests(factory) == []
+
+        # without a server ID, the requester's own server is used
+        response = await client.post(REQUESTS, headers=headers, json=by_item("movie"))
+        assert response.status_code == 201, response.text
+        assert response.json()["media_id"] == movie.id
+        assert response.json()["movie_version_id"] == version.id
+
+
+@pytest.mark.anyio
+async def test_server_item_id_never_resolves_on_another_servers_title(monkeypatch):
+    async with api(monkeypatch) as (client, factory), factory() as db:
+        user, movie, version, main, linked = await seed_servers(db)
+        version.service_item_id = "1234"  # the main server's ID for this movie
+        _, headers = await token(db, "delete_requests:create")
+        await db.commit()
+        body = file_request()
+        del body["tmdb_id"]
+        body["source_item_id"] = "1234"
+
+        # the account only exists on the linked server, where 1234 is not synced
+        await link_requester(db, user, linked)
+        response = await client.post(REQUESTS, headers=headers, json=body)
+        assert response.status_code == 404, response.text
+        assert await filed_requests(factory) == []
+
+        # an account on both servers has to say which one the ID belongs to
+        await link_requester(db, user, main)
+        response = await client.post(REQUESTS, headers=headers, json=body)
+        assert response.status_code == 409, response.text
+        body["requester"]["source_service_config_id"] = main.id
+        response = await client.post(REQUESTS, headers=headers, json=body)
+        assert response.status_code == 201, response.text
+        assert response.json()["media_id"] == movie.id
+
+
+@pytest.mark.anyio
+async def test_filing_a_delete_request_bounds_its_inputs(monkeypatch):
+    async with api(monkeypatch) as (client, factory), factory() as db:
+        user, _, _, main, _ = await seed_servers(db)
+        await link_requester(db, user, main)
+        _, headers = await token(db, "delete_requests:create")
+        await db.commit()
+        huge = 2**70
+        bodies = [
+            file_request(movie_version_id=huge),
+            file_request(season_id=huge),
+            file_request(episode_id=huge),
+            file_request(source_user_id=""),
+            file_request(source_user_id="x" * 256),
+        ]
+        bodies.append(file_request(main))
+        bodies[-1]["requester"]["source_service_config_id"] = huge
+        for body in bodies:
+            response = await client.post(REQUESTS, headers=headers, json=body)
+            assert response.status_code == 422, (body, response.text)

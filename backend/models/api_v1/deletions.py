@@ -9,12 +9,16 @@ from backend.models.media_locator import MediaLocator
 from backend.models.requests import DeleteRequestResponse
 
 
+# the largest value the database's integer columns hold
+MAX_DB_INT = 2147483647
+
+
 class DeleteRequestRequester(BaseModel):
     """The media server account asking, as linked to a local user."""
 
     source_service: Service
-    source_service_config_id: int | None = None
-    source_user_id: str
+    source_service_config_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT)
+    source_user_id: str = Field(min_length=1, max_length=255)
 
 
 class ExternalDeleteRequestCreate(MediaLocator):
@@ -23,9 +27,9 @@ class ExternalDeleteRequestCreate(MediaLocator):
         *MediaLocator.locator_fields,
     )
 
-    movie_version_id: int | None = Field(default=None, ge=1)
-    season_id: int | None = Field(default=None, ge=1)
-    episode_id: int | None = Field(default=None, ge=1)
+    movie_version_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT)
+    season_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT)
+    episode_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT)
     reason: str | None = Field(default=None, max_length=1000)
     requester: DeleteRequestRequester
     # the requester's media server item ID, instead of a locator
