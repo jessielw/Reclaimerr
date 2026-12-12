@@ -12731,8 +12731,34 @@ async def _delete_series_candidates(
                             removal_notes: list[str] = []
                             # delete series folder from disk using arr_series_path
                             s_refs = series_data.get(series_id, {}).get("refs", [])
+                            # The media server's folder for this series. A Sonarr
+                            # folder that does not hold it belongs to another show
+                            # and must not be removed on this show's say-so.
+                            owned_media_paths = [
+                                r.path
+                                for r in series.service_refs
+                                if r.service == unmonitor_svc_type and r.path
+                            ]
                             for ref_config_id, _, arr_series_path in s_refs:
                                 if not arr_series_path:
+                                    continue
+                                if owned_media_paths and not any(
+                                    _path_matches_arr_folder(
+                                        media_path,
+                                        arr_series_path,
+                                        path_mappings_series,
+                                        path_service_type=unmonitor_svc_type.value
+                                        if unmonitor_svc_type
+                                        else None,
+                                        arr_service_type=Service.SONARR.value,
+                                        arr_service_config_id=ref_config_id,
+                                    )
+                                    for media_path in owned_media_paths
+                                ):
+                                    removal_notes.append(
+                                        f"Sonarr folder '{arr_series_path}' does "
+                                        "not hold this series' media server path"
+                                    )
                                     continue
                                 initial_path = Path(arr_series_path)
                                 local_path: Path | None = initial_path
