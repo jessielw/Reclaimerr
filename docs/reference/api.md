@@ -23,6 +23,7 @@ Available scopes are:
 - `candidates:read` for candidate lookup, status queries, and the unified leaving-soon feed.
 - `candidates:manage` for cancellation, postponement, timer resets, and candidate protection. This also grants `candidates:read`.
 - `delete_requests:read` for delete request lookup and approval options.
+- `delete_requests:create` for filing a pending delete request on behalf of a linked media server user. It grants no read, approve, deny, or management access.
 - `delete_requests:manage` for approving, denying, and retrying requests and changing their schedules. This also grants `delete_requests:read`.
 - `scheduled_deletions:read` for standalone and request-linked schedule lookup.
 - `scheduled_deletions:manage` for creating, rescheduling, and canceling standalone manual schedules. This also grants `scheduled_deletions:read`.
@@ -156,7 +157,21 @@ Both movie endpoints include a `versions` array, ordered by Reclaimerr version I
 - `POST /api/v1/delete-requests/{id}/approve` accepts `admin_notes` and `scheduled_at`. Send `{}` to use the configured grace period, `{"scheduled_at":null}` to queue immediately, or a future ISO 8601 timestamp with a timezone to schedule it.
 - `POST /api/v1/delete-requests/{id}/deny` accepts `{}` or a body with `admin_notes`. `POST /api/v1/delete-requests/{id}/retry` retries an approved request whose immediate execution failed or was deferred. Reschedule a linked schedule to retry it.
 
-`media_server_items` uses the same shape as [Leaving Soon](#leaving-soon) and identifies the requested media. `requested_by_media_identities` identifies the requester. For a token review, `reviewed_by_api_token_id` and `reviewed_by_api_token_name` identify the reviewer. Request creation and withdrawal are available through the web UI.
+`media_server_items` uses the same shape as [Leaving Soon](#leaving-soon) and identifies the requested media. `requested_by_media_identities` identifies the requester. For a token review, `reviewed_by_api_token_id` and `reviewed_by_api_token_name` identify the reviewer. Request withdrawal is available through the web UI.
+
+`POST /api/v1/delete-requests` files a request for a media server user and requires `delete_requests:create`. Send `media_type`, exactly one of `source_item_id` or a title locator as for [Protections](#protections), optional `movie_version_id`, `season_id`, `episode_id`, and `reason`, and a `requester` with `source_service`, `source_service_config_id`, and `source_user_id` (see [User Import](#user-import)). `source_service_config_id` is optional: without it, the user ID is matched on every server of that service, and HTTP 409 is returned if those links belong to different accounts. With `source_item_id`, the server is taken from the requester's links, and HTTP 409 is returned if they span several servers. The requester must be linked to an active account with the request permission; unlinked identities return HTTP 404 and accounts that may not request return HTTP 403. Accounts are never created, and the request stays pending even if the user can auto-approve. It returns HTTP 201 with only `id`, `status`, `media_type`, `media_id`, `target_scope`, `movie_version_id`, `season_id`, `episode_id`, `media_title`, and `created_at`, so the response contains no account details. The status codes still reveal some state: HTTP 404, 403, and 409 can show whether an identity is linked, active, or shared by several users, and HTTP 400 whether the media is protected or already requested. Protected media and duplicate pending requests return HTTP 400. The request appears as the linked user's own request; it is not tagged with the API token that filed it.
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer $RECLAIMERR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"media_type":"movie","tmdb_id":550,"requester":{"source_service":"jellyfin","source_service_config_id":1,"source_user_id":"provider-user-id"}}' \
+  "https://reclaimerr.example/api/v1/delete-requests"
+```
+
+Integrations acting on a media server item should send `source_item_id`, because a provider ID such as `tmdb_id` can be shared by different shows of which Reclaimerr keeps only one. It is the item ID on the requester's server, exactly as synced (Jellyfin: 32 lowercase hex characters), and is matched only against synced items of `requester.source_service`, and of `source_service_config_id` when given. An unknown item returns HTTP 404 and one matching several titles returns HTTP 409. A series ID requests the whole series, so `season_id` and `episode_id` are rejected; season and episode item IDs are not accepted. A movie ID requests only that item's version: a `movie_version_id` outside the item returns HTTP 422, and an item holding some but not all of a movie's versions needs `movie_version_id` (HTTP 409). An item on a linked server must also match the main server by name (a series by folder, a movie by folder and file), or HTTP 404 is returned.
+
+Do not give the same integration token `delete_requests:manage`, since it could then approve its own requests.
 
 ### Scheduled Deletions
 
