@@ -361,6 +361,7 @@ export type ApiTokenScope =
   | "candidates:read"
   | "candidates:manage"
   | "delete_requests:read"
+  | "delete_requests:create"
   | "delete_requests:manage"
   | "events:read"
   | "media:read"
