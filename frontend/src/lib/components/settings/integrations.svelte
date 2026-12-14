@@ -74,6 +74,11 @@
       description: "View requests, review history, and execution status",
     },
     {
+      value: "delete_requests:create",
+      label: "Create delete requests",
+      description: "File requests on behalf of linked media users",
+    },
+    {
       value: "delete_requests:manage",
       label: "Manage delete requests",
       description:

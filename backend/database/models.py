@@ -2235,6 +2235,11 @@ class DeleteRequest(Base):
     reviewed_by: Mapped[User | None] = relationship(
         foreign_keys=[reviewed_by_user_id], init=False, lazy="noload", repr=False
     )
+    # Submission snapshots remain available after a token is deleted.
+    submitted_by_api_token_id: Mapped[int | None] = mapped_column(default=None)
+    submitted_by_api_token_name: Mapped[str | None] = mapped_column(
+        String(100), default=None
+    )
     reviewed_by_api_token_id: Mapped[int | None] = mapped_column(
         ForeignKey("api_tokens.id", ondelete="SET NULL"), default=None
     )

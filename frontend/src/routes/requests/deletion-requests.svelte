@@ -468,7 +468,14 @@
                     {selectedRequest.media_title}
                   </h2>
                   <p class="text-sm text-muted-foreground">
-                    Requested {formatDate(selectedRequest.created_at)} by @{selectedRequest.requested_by_username}
+                    {#if selectedRequest.submitted_by_api_token_id != null}
+                      Submitted {formatDate(selectedRequest.created_at)} by
+                      {selectedRequest.submitted_by_api_token_name}
+                      (API token #{selectedRequest.submitted_by_api_token_id})
+                      on behalf of @{selectedRequest.requested_by_username}
+                    {:else}
+                      Requested {formatDate(selectedRequest.created_at)} by @{selectedRequest.requested_by_username}
+                    {/if}
                   </p>
                 </div>
                 <RequestStatusBadge status={selectedRequest.status} />

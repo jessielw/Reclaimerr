@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from backend.core.api_tokens import ApiPrincipal
 from backend.core.auth import (
     get_current_user,
     has_permission,
@@ -135,6 +136,16 @@ async def create_delete_request(
     db: AsyncSession = Depends(get_db),
 ) -> DeleteRequestResponse:
     """Create a delete request for a movie or series."""
+    return await file_delete_request(request_data, user, db)
+
+
+async def file_delete_request(
+    request_data: CreateDeleteRequest,
+    user: User,
+    db: AsyncSession,
+    *,
+    principal: ApiPrincipal | None = None,
+) -> DeleteRequestResponse:
     if not has_permission(user, Permission.REQUEST):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -298,6 +309,8 @@ async def create_delete_request(
         episode_number_snapshot=episode.episode_number if episode else None,
         episode_name_snapshot=episode.name if episode else None,
         requested_by_user_id=user.id,
+        submitted_by_api_token_id=principal.token_id if principal else None,
+        submitted_by_api_token_name=principal.name if principal else None,
         reason=request_data.reason,
     )
     db.add(delete_request)
@@ -309,13 +322,19 @@ async def create_delete_request(
         f"{request_data.media_type.value} '{media.title}' (ID: {request_data.media_id})"
     )
 
+    message = f"{user.username} requested deletion for {media.title}"
+    submitted_by = None
+    if principal is not None:
+        submitted_by = f"{principal.name} (API token #{principal.token_id})"
+        message = f"{submitted_by} filed a delete request for {media.title} on behalf of {user.username}"
     try:
         await notify_admins(
             notification_type=NotificationType.ADMIN_NEW_DELETE_REQUEST,
             title="New Delete Request",
-            message=f"{user.username} requested deletion for {media.title}",
+            message=message,
             context={
                 "actor": user.username,
+                "submitted_by": submitted_by,
                 "media_title": media.title,
                 "media_year": media.year,
                 "media_type": request_data.media_type.value,
@@ -353,6 +372,8 @@ async def create_delete_request(
         episode_name=episode.name if episode else None,
         requested_by_user_id=user.id,
         requested_by_username=user.username,
+        submitted_by_api_token_id=delete_request.submitted_by_api_token_id,
+        submitted_by_api_token_name=delete_request.submitted_by_api_token_name,
         requested_by_media_identities=(await linked_media_identities(db, [user.id]))[
             user.id
         ],

@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.25] - 2026-12-13
+
+### Added
+
+- `POST /api/v1/delete-requests` lets an integration with the new `delete_requests:create` token scope file a pending delete request on behalf of a linked media server user.
+- Season cleanup rules can use **Season finale downloaded** and **Days since season finale imported** to start a grace period when the finale becomes available locally. The age uses the earliest successful Sonarr import still in history, so quality upgrades preserve that date. (#583)
+
+### Changed
+
+- Updated several backend + frontend dependencies.
+
+### Fixed
+
+- Series sync no longer attaches a Sonarr entry to a second show that shares a TMDB ID with another. A TMDB match is now rejected when both sides have a TVDB ID and they differ, and the TVDB lookup finds the right show.
+- Auto delete not wrapping correctly in some scenarios on the candidates page. 
+
 ## [0.6.24] - 2026-12-10
 
 ### Added

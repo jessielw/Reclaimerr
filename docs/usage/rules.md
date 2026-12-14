@@ -482,6 +482,23 @@ Season fully watched is true                                 (candidate)
 Days since watched in this or earlier seasons < 90           (protect)
 ```
 
+### Season Finale Downloads
+
+Season rules can check when the finale of that season became available locally. Sonarr must tag the episode as a season or series finale.
+
+| Field | Meaning |
+| --- | --- |
+| Season finale downloaded | Sonarr reports a file for this season's finale. |
+| Days since season finale imported | Days since the earliest successful import in Sonarr history for the downloaded finale. If no matching history exists, Reclaimerr uses the current file's import date if available. |
+
+The age is missing when the finale has no file or import date. If the series is mapped to multiple Sonarr instances, a finale file on any mapped instance counts, and the earliest import date among the downloaded copies is used. If the import history request fails, the affected age is unknown and existing automated protections for rules using it are kept.
+
+```text
+Season finished airing is true
+Season finale downloaded is true
+Days since season finale imported > 90                      (candidate)
+```
+
 ### Targeting One Copy Of A Series
 
 If you keep the same series twice - an HD copy and a UHD copy - both share one set of season records, so season fields such as size, path, resolution, and HDR describe whichever copy your main media server reported, not the copy you had in mind. A condition like `video.height is 2160` therefore cannot reliably single out the UHD copy.

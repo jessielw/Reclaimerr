@@ -82,6 +82,32 @@ def test_first_import_dates_page_through_server_cap_and_keep_earliest():
     asyncio.run(run())
 
 
+def test_episode_first_import_dates_keep_each_episodes_earliest_successful_import():
+    async def run():
+        client = SonarrClient(api_key="key", base_url="http://sonarr")
+        records = [
+            {**_event(12, "2026-06-20T12:00:00Z"), "episodeId": 101},
+            {**_event(12, "2026-06-10T08:00:00-04:00"), "episodeId": 101},
+            {**_event(12, "2026-06-01T12:00:00Z", "grabbed"), "episodeId": 101},
+            {**_event(12, "2026-05-01T12:00:00Z", 3), "episodeId": 102},
+            _event(12, "2026-04-01T12:00:00Z"),
+        ]
+        try:
+            with patch.object(
+                SonarrClient,
+                "_make_request",
+                AsyncMock(return_value=(200, {"totalRecords": 5, "records": records})),
+            ):
+                assert await client.get_episode_first_import_dates() == {
+                    101: datetime(2026, 6, 10, 12),
+                    102: datetime(2026, 5, 1, 12),
+                }
+        finally:
+            await client.session.close()
+
+    asyncio.run(run())
+
+
 def test_import_history_without_total_pages_until_empty():
     async def run():
         client = SonarrClient(api_key="key", base_url="http://sonarr")
