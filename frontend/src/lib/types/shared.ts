@@ -1204,6 +1204,8 @@ export interface ProtectionRequest {
 
 // delete requests
 export interface DeleteRequest {
+  submitted_by_api_token_id?: number | null;
+  submitted_by_api_token_name?: string | null;
   id: number;
   media_type: MediaType;
   poster_url: string | null;

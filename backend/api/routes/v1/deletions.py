@@ -222,12 +222,9 @@ async def _resolve_source_item(
         if version_id not in version_ids:
             raise HTTPException(422, "movie_version_id does not belong to this item")
         return media_id, version_id
-    every_version = await db.scalars(
-        select(MovieVersion.id).where(MovieVersion.movie_id == media_id)
-    )
-    if len(version_ids) > 1 and version_ids != set(every_version):
+    if len(version_ids) > 1:
         raise HTTPException(409, "This item has several versions; choose one")
-    return media_id, next(iter(version_ids)) if len(version_ids) == 1 else None
+    return media_id, next(iter(version_ids))
 
 
 @request_router.post("", status_code=201)
@@ -260,7 +257,7 @@ async def create_delete_request(
         media_id, movie_version_id = await _resolve_source_item(db, request)
     # The web UI's handler checks the request permission and every media rule. It
     # only ever creates pending requests, even for users who can auto-approve.
-    created = await delete_requests.create_delete_request(
+    created = await delete_requests.file_delete_request(
         CreateDeleteRequest(
             media_type=request.media_type,
             media_id=media_id,
@@ -271,6 +268,7 @@ async def create_delete_request(
         ),
         user,
         db,
+        principal=principal,
     )
     LOG.info(
         f"API token {principal.name!r} (ID {principal.token_id}) filed delete "

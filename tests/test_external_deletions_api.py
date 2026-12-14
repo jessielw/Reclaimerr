@@ -805,7 +805,10 @@ async def test_filing_a_delete_request_creates_one_pending_request(monkeypatch):
     async with api(monkeypatch) as (client, factory), factory() as db:
         user, movie, _, main, _ = await seed_servers(db)
         await link_requester(db, user, main)
-        _, headers = await token(db, "delete_requests:create")
+        submitter, headers = await token(
+            db, "delete_requests:create", name="Media bridge"
+        )
+        _, reader = await token(db, "delete_requests:read")
         await db.commit()
         body = file_request(main, reason="Nobody watches it")
         response = await client.post(REQUESTS, headers=headers, json=body)
@@ -818,12 +821,22 @@ async def test_filing_a_delete_request_creates_one_pending_request(monkeypatch):
             created
         )
         assert "scheduler" not in response.text
+        assert "submitted_by_api_token_id" not in created
+        assert "submitted_by_api_token_name" not in created
         (row,) = await filed_requests(factory)
         assert row.requested_by_user_id == user.id and row.id == created["id"]
 
         duplicate = await client.post(REQUESTS, headers=headers, json=body)
         assert duplicate.status_code == 400
         assert len(await filed_requests(factory)) == 1
+
+        submitter.revoked_at = datetime.now(UTC)
+        submitter.name = "Renamed"
+        await db.commit()
+        detail = await client.get(f"{REQUESTS}/{created['id']}", headers=reader)
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["submitted_by_api_token_id"] == submitter.id
+        assert detail.json()["submitted_by_api_token_name"] == "Media bridge"
 
 
 @pytest.mark.anyio
@@ -917,3 +930,38 @@ async def test_filing_a_delete_request_bounds_its_inputs(monkeypatch):
         for body in bodies:
             response = await client.post(REQUESTS, headers=headers, json=body)
             assert response.status_code == 422, (body, response.text)
+
+
+@pytest.mark.anyio
+async def test_server_item_matching_all_movie_versions_requires_explicit_version(
+    monkeypatch,
+):
+    async with api(monkeypatch) as (client, factory), factory() as db:
+        user, movie, first, main, _ = await seed_servers(db)
+        await link_requester(db, user, main)
+        db.add(
+            MovieVersion(
+                movie_id=movie.id,
+                service=first.service,
+                service_item_id=first.service_item_id,
+                service_media_id="4k",
+                library_id="movies",
+                library_name="Movies",
+                path="/movies/4k.mkv",
+            )
+        )
+        _, headers = await token(db, "delete_requests:create")
+        await db.commit()
+
+        body = file_request(main, source_item_id=first.service_item_id)
+        del body["tmdb_id"]
+        response = await client.post(REQUESTS, headers=headers, json=body)
+        assert response.status_code == 409, response.text
+        assert await filed_requests(factory) == []
+
+        body["movie_version_id"] = first.id
+        response = await client.post(REQUESTS, headers=headers, json=body)
+        assert response.status_code == 201, response.text
+        (row,) = await filed_requests(factory)
+        assert row.movie_version_id == first.id
+        assert row.target_scope == "movie_version"
