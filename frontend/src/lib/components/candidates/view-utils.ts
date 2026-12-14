@@ -421,7 +421,7 @@ export const candidateMediaMetaFields = (
     //   : "Auto-delete eligibility",
     label: entry.scheduled_deletion_at ? "Scheduled deletion" : "Auto delete",
     value: candidateAutoDeleteLabel(entry, formatDate),
-    // containerClass: "rounded-sm bg-destructive/10 px-1.5",
+    containerClass: "basis-full",
     // labelClass: "font-medium text-destructive/75",
     valueClass: entry.auto_delete_is_active
       ? "font-semibold text-destructive/70"
