@@ -267,7 +267,9 @@ class SonarrClient:
             if isinstance(series, Mapping)
         ]
 
-    async def get_import_history(self, page_size: int = 1000):
+    async def get_import_history(
+        self, page_size: int = 1000
+    ) -> list[dict[str, object]]:
         """Get successful episode imports globally, including every history page."""
         if page_size <= 0:
             raise ValueError("Import history page size must be positive")
@@ -315,15 +317,22 @@ class SonarrClient:
                 return records
             page += 1
 
-    async def get_first_import_dates(self):
+    async def get_first_import_dates(self) -> dict[int, datetime]:
         """Earliest successful episode import per series, as naive UTC dates."""
+        return await self._get_first_import_dates("seriesId")
+
+    async def get_episode_first_import_dates(self) -> dict[int, datetime]:
+        """Earliest successful import per Sonarr episode, as naive UTC dates."""
+        return await self._get_first_import_dates("episodeId")
+
+    async def _get_first_import_dates(self, id_field: str) -> dict[int, datetime]:
         dates: dict[int, datetime] = {}
         for record in await self.get_import_history():
-            series_id = as_int(record.get("seriesId"))
+            item_id = as_int(record.get(id_field))
             imported_at = _as_datetime(record.get("date"))
-            if series_id is None or series_id <= 0 or imported_at is None:
+            if item_id is None or item_id <= 0 or imported_at is None:
                 continue
-            dates[series_id] = min(dates.get(series_id, imported_at), imported_at)
+            dates[item_id] = min(dates.get(item_id, imported_at), imported_at)
         return dates
 
     async def get_disk_space(
@@ -947,20 +956,27 @@ class SonarrClient:
         )
 
     async def get_episodes(
-        self, series_id: int, season_number: int | None = None
+        self,
+        series_id: int,
+        season_number: int | None = None,
+        *,
+        include_episode_file: bool = False,
     ) -> list[dict[str, object]]:
         """Get episodes for a series, optionally limited to one season.
 
         Args:
             series_id: Sonarr series ID
             season_number: Optional Sonarr season number
+            include_episode_file: Include the current file's metadata
 
         Returns:
             List of episode dicts
         """
-        params: dict[str, int] = {"seriesId": series_id}
+        params: dict[str, int | bool] = {"seriesId": series_id}
         if season_number is not None:
             params["seasonNumber"] = season_number
+        if include_episode_file:
+            params["includeEpisodeFile"] = True
         status_code, data = await self._make_request(
             "GET", "episode", params=params, timeout=60
         )
@@ -981,23 +997,11 @@ class SonarrClient:
     async def get_episode_sync_data(self, series_id: int) -> SonarrEpisodeSyncData:
         """Return Sonarr's canonical episode inventory and file-import dates."""
 
-        status_code, data = await self._make_request(
-            "GET",
-            "episode",
-            params={"seriesId": series_id, "includeEpisodeFile": True},
-            timeout=60,
-        )
-        if not isinstance(data, list):
-            raise ValueError(
-                f"Invalid episode response for series {series_id} "
-                f"(status: {status_code})"
-            )
+        data = await self.get_episodes(series_id, include_episode_file=True)
 
         dates: dict[tuple[int, int], datetime] = {}
         episode_numbers_by_season: dict[int, set[int]] = {}
         for episode in data:
-            if not isinstance(episode, Mapping):
-                continue
             season_number = as_int(episode.get("seasonNumber"))
             episode_number = as_int(episode.get("episodeNumber"))
             if (

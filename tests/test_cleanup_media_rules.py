@@ -444,6 +444,8 @@ class _SonarrEpisodeStateClientFake:
         self._fail_episodes = fail_episodes
         self.series_calls = 0
         self.episode_calls: list[tuple[int, int | None]] = []
+        self.episode_file_requests: list[int] = []
+        self.get_episode_first_import_dates = AsyncMock(return_value={})
 
     async def get_all_series(self) -> list[SimpleNamespace]:
         self.series_calls += 1
@@ -455,8 +457,12 @@ class _SonarrEpisodeStateClientFake:
         self,
         series_id: int,
         season_number: int | None = None,
+        *,
+        include_episode_file: bool = False,
     ) -> list[dict[str, object]]:
         self.episode_calls.append((series_id, season_number))
+        if include_episode_file:
+            self.episode_file_requests.append(series_id)
         if self._fail_episodes:
             raise RuntimeError("sonarr episodes unavailable")
         if season_number is None:
@@ -2079,7 +2085,7 @@ class CleanupMediaRuleTests(unittest.TestCase):
             {"seasonNumber": 3, "airDateUtc": None},
         ]
 
-        states = _sonarr_season_air_states(episodes, now)
+        states = _sonarr_season_air_states([(episodes, {})], now)
 
         self.assertTrue(states[1].has_finale)
         self.assertFalse(states[1].has_unaired_episodes)
@@ -5082,6 +5088,150 @@ class CleanupScanIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.matches, [])
         self.assertEqual(result.metadata.sonarr_unavailable_count, 1)
+
+    async def test_season_finale_preview_uses_file_status_and_first_import(
+        self,
+    ) -> None:
+        downloaded = _make_single_condition_rule(
+            name="downloaded-finale",
+            media_type=MediaType.SERIES,
+            target_scope=TARGET_SEASON,
+            field="sonarr.season_finale_downloaded",
+            operator="is_true",
+        )
+        aged = _make_single_condition_rule(
+            name="old-finale-import",
+            media_type=MediaType.SERIES,
+            target_scope=TARGET_SEASON,
+            field="sonarr.days_since_season_finale_imported",
+            operator="greater_than",
+            value=90,
+        )
+        async with self._sessionmaker() as db:
+            config = ServiceConfig(
+                service_type=Service.SONARR,
+                base_url="http://sonarr-finale",
+                api_key="x",
+                name="sonarr-finale",
+                enabled=True,
+            )
+            series = Series(title="Finale", tmdb_id=11012, size=1024)
+            other_series = Series(title="Other Finale", tmdb_id=11013, size=1024)
+            db.add_all([config, series, other_series, downloaded, aged])
+            await db.flush()
+            seasons = [_make_physical_season(series.id, i) for i in range(1, 4)]
+            other_season = _make_physical_season(other_series.id)
+            db.add_all([*seasons, other_season])
+            db.add_all(
+                SeriesArrRef(
+                    series_id=row.id,
+                    service_config_id=config.id,
+                    arr_series_id=arr_id,
+                    tmdb_id=row.tmdb_id,
+                )
+                for row, arr_id in [(series, 512), (other_series, 513)]
+            )
+            await db.commit()
+            config_id = config.id
+            downloaded_id, missing_id, recent_id = [season.id for season in seasons]
+            fallback_id = other_season.id
+
+        now = datetime.now(UTC)
+        old = now - timedelta(days=120)
+        recent = now - timedelta(days=5)
+        fake_client = _SonarrEpisodeStateClientFake(
+            series=[SimpleNamespace(id=arr_id, seasons=[]) for arr_id in (512, 513)],
+            episodes={
+                (512, 1): [
+                    {
+                        "id": 1,
+                        "seasonNumber": 1,
+                        "finaleType": "season",
+                        "hasFile": True,
+                        "episodeFile": {"dateAdded": recent.isoformat()},
+                    },
+                ],
+                (512, 2): [
+                    {
+                        "id": 2,
+                        "seasonNumber": 2,
+                        "finaleType": "season",
+                        "hasFile": False,
+                    },
+                    {"id": 3, "seasonNumber": 2, "hasFile": True},
+                ],
+                (512, 3): [
+                    {
+                        "id": 4,
+                        "seasonNumber": 3,
+                        "finaleType": "series",
+                        "hasFile": True,
+                    },
+                ],
+                (513, 1): [
+                    {
+                        "id": 5,
+                        "seasonNumber": 1,
+                        "finaleType": "season",
+                        "hasFile": True,
+                        "episodeFile": {"dateAdded": old.isoformat()},
+                    },
+                ],
+            },
+        )
+        fake_client.get_episode_first_import_dates.return_value = {
+            1: old,
+            2: old,
+            3: old,
+            4: recent,
+        }
+        with (
+            patch.object(
+                cleanup_tasks.service_manager,
+                "_sonarr_clients",
+                {config_id: fake_client},
+            ),
+            patch.object(cleanup_tasks.service_manager, "_sonarr", None),
+            patch.object(
+                cleanup_tasks.EpisodeOrderingSnapshot,
+                "check_series",
+                new=AsyncMock(return_value=None),
+            ),
+        ):
+            async with self._sessionmaker() as db:
+                rules = {
+                    rule.name: rule
+                    for rule in (await db.execute(select(ReclaimRule))).scalars()
+                }
+                status = await collect_rule_preview_matches_with_metadata(
+                    db, [rules[downloaded.name]]
+                )
+                self.assertEqual(fake_client.episode_file_requests, [])
+                fake_client.get_episode_first_import_dates.assert_not_awaited()
+                age = await collect_rule_preview_matches_with_metadata(
+                    db, [rules[aged.name]]
+                )
+                fake_client.get_episode_first_import_dates.assert_awaited_once()
+                self.assertCountEqual(fake_client.episode_file_requests, [512, 513])
+
+                fake_client.get_episode_first_import_dates.side_effect = RuntimeError(
+                    "history unavailable"
+                )
+                unavailable = await collect_rule_preview_matches_with_metadata(
+                    db, [rules[aged.name]]
+                )
+
+        self.assertCountEqual(
+            [match.season_id for match in status.matches],
+            [downloaded_id, recent_id, fallback_id],
+        )
+        self.assertCountEqual(
+            [match.season_id for match in age.matches], [downloaded_id, fallback_id]
+        )
+        self.assertEqual(age.metadata.sonarr_unavailable_count, 0)
+        self.assertNotIn(missing_id, [match.season_id for match in age.matches])
+        self.assertEqual(unavailable.matches, [])
+        self.assertEqual(unavailable.metadata.sonarr_unavailable_count, 2)
 
     async def test_sonarr_status_rule_uses_bulk_series_without_episode_fetch(
         self,

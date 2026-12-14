@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - `POST /api/v1/delete-requests` lets an integration with the new `delete_requests:create` token scope file a pending delete request on behalf of a linked media server user.
+- Season cleanup rules can use **Season finale downloaded** and **Days since season finale imported** to start a grace period when the finale becomes available locally. The age uses the earliest successful Sonarr import still in history, so quality upgrades preserve that date. (#583)
 
 ### Fixed
 
