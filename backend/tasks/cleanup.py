@@ -9067,7 +9067,7 @@ async def _storage_pressure_order(
     eligible_ids, _, _ = await _select_auto_delete_eligible_candidate_ids(
         pressure_rules=rule_ids,
         media_type=media_type,
-        **({"pressure_review": True} if policy.review_days else {}),
+        pressure_review=policy.review_days > 0,
     )
     revalidation = await _revalidate_auto_delete_candidate_ids(
         eligible_ids, pressure_rules=rule_ids
@@ -9191,7 +9191,6 @@ async def _run_storage_pressure(
         if policy.review_days
         else {}
     )
-    review_options = {"pressure_review": True} if policy.review_days else {}
     for index, target in enumerate(targets):
         if control is not None and control.stop_requested:
             return {**run, "reason": "stopped_by_admin"}
@@ -9206,7 +9205,7 @@ async def _run_storage_pressure(
         eligible, _, _ = await _select_auto_delete_eligible_candidate_ids(
             pressure_rules=set(policy.rule_ids),
             only_id=target.candidate_id,
-            **review_options,
+            pressure_review=policy.review_days > 0,
         )
         if not eligible:
             continue
@@ -15686,7 +15685,7 @@ async def _delete_verified_pressure_target(
     eligible, _, _ = await _select_auto_delete_eligible_candidate_ids(
         pressure_rules=set(dispatch.authorizing_rules),
         only_id=target.candidate_id,
-        **({"pressure_review": True} if policy.review_days else {}),
+        pressure_review=policy.review_days > 0,
     )
     if not eligible:
         raise _PressureTargetIneligible

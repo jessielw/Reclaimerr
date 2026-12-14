@@ -107,8 +107,9 @@ def _target(id, day):
 def test_pressure_stops_at_measured_target_or_unavailable_disk(
     monkeypatch, policy, readings, expected, reason
 ):
-    async def select_current(*, pressure_rules, only_id):
+    async def select_current(*, pressure_rules, only_id, pressure_review):
         assert pressure_rules == {1}
+        assert pressure_review is False
         return [only_id], 0, 0
 
     async def revalidate(ids, *, pressure_rules):
