@@ -17,6 +17,7 @@
     unit: "gib" | "percent";
     start: number;
     target: number;
+    review_days: number;
     rule_ids: number[];
     library_ids: number[];
   };
@@ -61,6 +62,7 @@
   const labels: Record<string, string> = {
     above_start_threshold: "Free space was at or above the start threshold.",
     target_reached: "The filesystem reached the recovery target.",
+    waiting_for_review: "Selected items are in their review period.",
     eligible_targets_exhausted:
       "Eligible targets ran out before reaching the recovery target.",
     disk_unavailable: "The filesystem reading could not be verified.",
@@ -93,6 +95,7 @@
   let unit = $state<Policy["unit"]>("gib");
   let start = $state<number>();
   let target = $state<number>();
+  let reviewDays = $state<number | undefined>(0);
   let ruleIds = $state<number[]>([]);
   let libraryIds = $state<number[]>([]);
   let preview = $state<Preview | null>(null);
@@ -191,6 +194,7 @@
       unit = saved.unit;
       start = saved.start;
       target = saved.target;
+      reviewDays = saved.review_days ?? 0;
       ruleIds = [...saved.rule_ids];
       libraryIds = [...saved.library_ids];
     } catch (failure) {
@@ -216,7 +220,12 @@
         "Enter a recovery target above the start threshold.",
       );
     }
-    if (!form.reportValidity() || start === undefined || target === undefined)
+    if (
+      !form.reportValidity() ||
+      start === undefined ||
+      target === undefined ||
+      reviewDays === undefined
+    )
       return;
     if (!ruleIds.length && (enabled || action === "preview")) {
       error = "Select at least one cleanup rule.";
@@ -241,6 +250,7 @@
       unit,
       start,
       target,
+      review_days: reviewDays,
       rule_ids: ruleIds,
       library_ids: libraryIds,
     };
@@ -459,6 +469,35 @@
                   bind:this={targetInput}
                 />
               </div>
+            </div>
+
+            <div class="space-y-1">
+              <label
+                class="block text-sm font-medium"
+                for="pressure-review-days"
+              >
+                Review period (days)
+              </label>
+              <input
+                class="pressure-control"
+                type="number"
+                id="pressure-review-days"
+                name="review_days"
+                min="0"
+                max="3650"
+                step="1"
+                required
+                aria-describedby="pressure-review-help"
+                bind:value={reviewDays}
+              />
+              <p
+                class="text-xs text-muted-foreground"
+                id="pressure-review-help"
+              >
+                When free space falls below the start threshold, selected items
+                appear in Leaving Soon for this many days. Use 0 to keep the
+                existing cleanup timing.
+              </p>
             </div>
 
             <fieldset class="space-y-1">

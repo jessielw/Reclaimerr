@@ -46,6 +46,7 @@ from backend.services.scheduled_deletions import (
     inventory_cache,
 )
 from backend.services.seerr_cache import SeerrRequestSnapshot, seerr_snapshot_cache
+from backend.services.storage_pressure import pressure_review_deadlines
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +201,9 @@ async def warn_requesters_before_deletion(
         (rule_id for c in candidates for rule_id in (c.matched_rule_ids or [])),
     )
     window_end = now + timedelta(days=window_days)
+    reviewed_deadlines = (
+        await pressure_review_deadlines(db, settings_row) if auto_delete_enabled else {}
+    )
     due: list[ReclaimCandidate] = []
     deadlines: dict[int, datetime] = {}
     manual_schedules = await active_schedules(db)
@@ -241,9 +245,14 @@ async def warn_requesters_before_deletion(
             series_delay_days=inputs.series_delay_days,
             now=now,
         )
-        if policy.is_enabled and policy.eligible_at <= window_end:
+        deadline = reviewed_deadlines.get(candidate.id)
+        if policy.is_enabled:
+            deadline = (
+                min(deadline, policy.eligible_at) if deadline else policy.eligible_at
+            )
+        if deadline is not None and deadline <= window_end:
             due.append(candidate)
-            deadlines[candidate.id] = policy.eligible_at
+            deadlines[candidate.id] = deadline
     if not due and not due_schedules:
         return result
 

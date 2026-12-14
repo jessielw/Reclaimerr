@@ -39,6 +39,9 @@ from backend.enums import (
     ProtectionRequestStatus,
     Service,
 )
+from backend.models.storage import StoragePressurePolicy, StoragePressureSource
+from backend.services.reclaim_stats import next_auto_delete_at
+from backend.tasks.cleanup import _build_leaving_soon_expected_item_ids
 
 pytestmark = pytest.mark.anyio
 NOW = datetime.now(UTC).replace(microsecond=0)
@@ -144,6 +147,89 @@ async def add_schedule(
     db.add(schedule)
     await db.flush()
     return schedule, job
+
+
+async def test_pressure_review_visibility_matches_media_server_collections(client_db):
+    client, db = client_db
+    config = ServiceConfig(
+        service_type=Service.PLEX,
+        name="Plex",
+        base_url="http://plex",
+        api_key="test",
+        enabled=True,
+        is_main=True,
+    )
+    rule = ReclaimRule(
+        name="Pressure",
+        media_type=MediaType.MOVIE,
+        target_scope="movie_version",
+        action={"auto_delete_enabled": True},
+    )
+    db.add_all([config, rule])
+    await db.flush()
+    selected = await add_candidate(db, rule=rule)
+    waiting = await add_candidate(db, rule=rule)
+    mixed = await add_candidate(db)
+    mixed.matched_rule_ids = [*mixed.matched_rule_ids, rule.id]
+    for name, candidate in (
+        ("selected", selected),
+        ("waiting", waiting),
+        ("mixed", mixed),
+    ):
+        version = MovieVersion(
+            movie_id=candidate.movie_id,
+            service=Service.PLEX,
+            service_item_id=name,
+            service_media_id=name,
+            library_id="library",
+            library_name="Movies",
+        )
+        db.add(version)
+        await db.flush()
+        candidate.movie_version_id = version.id
+    settings = GeneralSettings(
+        storage_pressure_policy=StoragePressurePolicy(
+            enabled=True,
+            source=StoragePressureSource(service_type="local", path="/media"),
+            unit="gib",
+            start=10,
+            target=20,
+            rule_ids=[rule.id],
+            review_days=1,
+        ).model_dump(mode="json")
+    )
+    db.add(settings)
+    await db.commit()
+
+    async def assert_visible(expected_ids, expected_keys):
+        result = await client.get("/api/v1/leaving-soon")
+        assert result.status_code == 200
+        assert {item["candidate_id"] for item in result.json()["items"]} == expected_ids
+        movies, _, deadlines = await _build_leaving_soon_expected_item_ids(db, [config])
+        assert movies == {config.id: expected_keys}
+        return result.json()["items"], deadlines[config.id]
+
+    await assert_visible({mixed.id}, {"mixed"})
+    assert await next_auto_delete_at(db) == NOW + timedelta(days=2)
+    deadline = NOW + timedelta(days=1)
+    settings.storage_pressure_review = {
+        str(selected.id): {"fingerprint": "test", "delete_at": deadline.isoformat()}
+    }
+    await db.commit()
+    items, deadlines = await assert_visible(
+        {mixed.id, selected.id}, {"mixed", "selected"}
+    )
+    assert await next_auto_delete_at(db) == deadline
+    selected_item = next(item for item in items if item["candidate_id"] == selected.id)
+    assert (
+        datetime.fromisoformat(selected_item["delete_at"])
+        == deadlines["selected"]
+        == deadline
+    )
+
+    selected.auto_delete_cancelled_at = NOW
+    await db.commit()
+    await assert_visible({mixed.id}, {"mixed"})
 
 
 async def test_combines_sources_and_exposes_only_public_fields(client_db):

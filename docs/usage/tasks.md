@@ -72,6 +72,8 @@ After ordinary cleanup, the task starts pressure cleanup if measured free space 
 
 The task remeasures free space after each target. It stops when it reaches the recovery target, runs out of eligible targets, cannot verify the next step, or confirms a deletion without a measurable increase in free space. A new scheduled run checks the start threshold again. Preview sizes are estimates. The Storage page shows the last run's measurements and stop reason. This policy coordinates cleanup within one Reclaimerr instance.
 
+Set **Review period (days)** on the Storage page to give users notice before pressure cleanup. Below the start threshold, the task selects the oldest verified items whose estimated sizes are needed to reach the recovery target. Only the selected items get a pressure deadline in Leaving Soon. The deadline starts when the item is selected, and the task updates the selection on each run. If free space recovers to the start threshold before a later run or an item is no longer needed, its pressure deadline clears. Before deletion, the task checks eligibility and measures free space again. A setting of `0` keeps the existing candidate review timing and allows pressure cleanup in the run that detects low space.
+
 The run stops before deleting if it cannot verify the oldest-first order. An edit to an authorizing rule also stops the run if it invalidates a queued deletion. During an active run, select **Stop after current item** in Storage to finish and verify any deletion already underway. Future scheduled runs still follow the saved policy. **Candidates** shows the review deadline and whether a pressure-only candidate is waiting for disk pressure or the policy is paused.
 
 ## Manual Vs Scheduled Runs

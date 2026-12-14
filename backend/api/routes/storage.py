@@ -145,6 +145,8 @@ async def save_storage_pressure(
     _admin: Annotated[User, Depends(require_admin)],
     db: AsyncSession = Depends(get_db),
 ) -> StoragePressurePolicy:
+    from backend.tasks.cleanup import request_leaving_soon_sync
+
     async with candidate_workflow_lock:
         if policy.enabled:
             await _validate_storage_pressure_selection(db, policy)
@@ -164,8 +166,14 @@ async def save_storage_pressure(
         if settings is None:
             settings = GeneralSettings()
             db.add(settings)
-        settings.storage_pressure_policy = policy.model_dump(mode="json")
+        saved_policy = policy.model_dump(mode="json")
+        changed = settings.storage_pressure_policy != saved_policy
+        if changed:
+            settings.storage_pressure_review = None
+        settings.storage_pressure_policy = saved_policy
         await db.commit()
+    if changed:
+        request_leaving_soon_sync()
     return policy
 
 

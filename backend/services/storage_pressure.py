@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from json import dumps
 from pathlib import Path
 from shutil import disk_usage
@@ -48,12 +49,18 @@ from backend.database.models import (
 )
 from backend.enums import MediaType, Service
 from backend.models.storage import GIB, StoragePressurePolicy, StoragePressureSource
+from backend.services.candidate_blockers import load_candidate_blockers
 from backend.services.media_identity import (
     MediaIdentityOwnership,
     load_media_identity_ownership,
 )
 from backend.services.radarr import RadarrClient
-from backend.services.scheduled_deletions import target_inventory
+from backend.services.scheduled_deletions import (
+    active_schedules,
+    blocking_schedule,
+    inventory_cache,
+    target_inventory,
+)
 from backend.services.sonarr import SonarrClient
 
 
@@ -319,6 +326,116 @@ class PressureTarget:
                 raise PressureUnavailable(
                     "A selected file is still present on the filesystem"
                 )
+
+
+async def pressure_review_deadlines(
+    db: AsyncSession, settings: GeneralSettings | None
+) -> dict[int, datetime]:
+    if not settings or not settings.storage_pressure_review:
+        return {}
+    try:
+        policy = pressure_policy(settings)
+    except PressureUnavailable:
+        return {}
+    if not policy or not policy.enabled or not policy.review_days:
+        return {}
+    entries = settings.storage_pressure_review
+    candidates = (
+        await db.scalars(
+            select(ReclaimCandidate).where(
+                ReclaimCandidate.id.in_([int(candidate_id) for candidate_id in entries])
+            )
+        )
+    ).all()
+    rules = (
+        await db.scalars(
+            select(ReclaimRule).where(
+                ReclaimRule.id.in_(policy.rule_ids), ReclaimRule.enabled.is_(True)
+            )
+        )
+    ).all()
+    active_rules = {rule.id for rule in rules if supported_pressure_rule(rule)}
+    now = datetime.now(UTC)
+    holds = await load_candidate_blockers(db, now)
+    schedules = await active_schedules(db)
+    cache = await inventory_cache(db, candidates, schedules)
+    deadlines = {}
+    for candidate in candidates:
+        if (
+            not active_rules.intersection(candidate.matched_rule_ids or [])
+            or candidate.auto_delete_cancelled_at is not None
+            or (
+                candidate.auto_delete_postponed_until is not None
+                and ensure_utc(candidate.auto_delete_postponed_until) > now
+            )
+            or holds.candidate_hold(candidate)
+            or holds.overlapping(candidate)
+            or await blocking_schedule(db, candidate, schedules, cache)
+        ):
+            continue
+        entry = entries[str(candidate.id)]
+        deadlines[candidate.id] = ensure_utc(datetime.fromisoformat(entry["delete_at"]))
+    return deadlines
+
+
+def pressure_review_selection(
+    policy: StoragePressurePolicy,
+    disk: PressureDisk,
+    targets: Sequence[PressureTarget],
+    previous: dict[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    """Select an oldest-first prefix of distinct deletion targets."""
+    selection: dict[str, Any] = {}
+    estimated_free = disk.free
+    files_seen: set[str] = set()
+    for target in targets:
+        if (
+            estimated_free / GIB
+            if policy.unit == "gib"
+            else estimated_free * 100 / disk.total
+        ) >= policy.target:
+            break
+        paths = {_absolute_path(file.path) for file in target.files}
+        if paths & files_seen:
+            continue
+        files_seen.update(paths)
+        estimated_free += sum(file.size for file in target.files)
+        fingerprint = sha256(
+            dumps(
+                (
+                    disk.device,
+                    disk.mount,
+                    disk.mounts,
+                    disk.total,
+                    target.service.value,
+                    target.config_id,
+                    target.arr_id,
+                    target.scope,
+                    sorted(
+                        (
+                            file.id,
+                            file.path,
+                            file.size,
+                            file.imported_at.isoformat(),
+                            file.local_identity,
+                        )
+                        for file in target.files
+                    ),
+                )
+            ).encode()
+        ).hexdigest()
+        key = str(target.candidate_id)
+        old = previous.get(key)
+        selection[key] = (
+            old
+            if old and old["fingerprint"] == fingerprint
+            else {
+                "fingerprint": fingerprint,
+                "delete_at": (now + timedelta(days=policy.review_days)).isoformat(),
+            }
+        )
+    return selection
 
 
 def _pressure_file(
