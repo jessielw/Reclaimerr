@@ -40,6 +40,7 @@ from backend.services.scheduled_deletions import (
     inventory_cache,
     schedule_execution_state,
 )
+from backend.services.storage_pressure import pressure_review_deadlines
 
 router = APIRouter(prefix="/api", tags=["calendar"])
 
@@ -103,9 +104,8 @@ async def get_calendar(
 ) -> CalendarResponse:
     """Return the scheduled deletions and moves falling inside a date window.
 
-    Deadlines are not stored: they are derived from each candidate's timer and
-    the delay its matched rules ask for, so this resolves them the same way the
-    candidates list and the auto-delete task do.
+    Ordinary deadlines come from candidate timers and rule delays. Disk-pressure
+    deadlines come from the current review selection.
     """
     if end < start:
         raise HTTPException(status_code=400, detail="end must not precede start")
@@ -152,6 +152,7 @@ async def get_calendar(
         ),
     )
     rule_actions_by_id = inputs.rule_actions_by_id
+    reviewed_deadlines = await pressure_review_deadlines(db, inputs.settings)
 
     now = datetime.now(UTC)
     buckets: dict[date, list[CalendarItem]] = {}
@@ -177,7 +178,19 @@ async def get_calendar(
             series_delay_days=inputs.series_delay_days,
             now=now,
         )
-        if not policy.is_enabled or policy.state not in SCHEDULED_AUTO_DELETE_STATES:
+        ordinary = policy.is_enabled and policy.state in SCHEDULED_AUTO_DELETE_STATES
+        reviewed_deadline = reviewed_deadlines.get(candidate.id)
+        if reviewed_deadline is not None and (
+            not ordinary or reviewed_deadline < policy.eligible_at
+        ):
+            uses_pressure_review = True
+            eligible_at = reviewed_deadline
+            state = "scheduled" if eligible_at > now else "eligible"
+        elif ordinary:
+            uses_pressure_review = False
+            eligible_at = ensure_utc(policy.eligible_at)
+            state = policy.state
+        else:
             continue
 
         title = _title_for(row, candidate)
@@ -197,14 +210,14 @@ async def get_calendar(
             )
             continue
 
-        eligible_at = ensure_utc(policy.eligible_at)
         day = (eligible_at + offset).date()
         if day < start or day > end:
             continue
 
         operation: CandidateOperation = (
             "move"
-            if any(
+            if not uses_pressure_review
+            and any(
                 (rule_actions_by_id.get(rule_id) or {}).get("move_instead_of_delete")
                 is True
                 for rule_id in (candidate.matched_rule_ids or [])
@@ -226,7 +239,7 @@ async def get_calendar(
                 episode_id=candidate.episode_id,
                 estimated_space_bytes=_estimated_bytes(row, candidate),
                 operation=operation,
-                state=policy.state,
+                state=state,
                 eligible_at=eligible_at,
             )
         )

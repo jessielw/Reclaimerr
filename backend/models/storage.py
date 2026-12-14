@@ -114,6 +114,7 @@ class StoragePressurePolicy(BaseModel):
     unit: Literal["gib", "percent"]
     start: float = Field(gt=0, allow_inf_nan=False)
     target: float = Field(gt=0, allow_inf_nan=False)
+    review_days: int = Field(default=0, ge=0, le=3650, strict=True)
     rule_ids: list[int] = Field(max_length=100)
     library_ids: list[int] = Field(default_factory=list, max_length=100)
 

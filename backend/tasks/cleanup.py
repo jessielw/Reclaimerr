@@ -241,6 +241,8 @@ from backend.services.storage_pressure import (
     PressureUnavailable,
     plan_pressure_target,
     pressure_policy,
+    pressure_review_deadlines,
+    pressure_review_selection,
     pressure_rule_revision,
     read_pressure_disk,
     supported_pressure_rule,
@@ -517,11 +519,11 @@ async def _load_auto_delete_context(
     matched_rule_ids: Iterable[Iterable[int] | None],
     *,
     include_pressure_rules: bool = False,
-) -> tuple[dict[int, dict[str, Any] | None], int, int]:
+) -> tuple[dict[int, dict[str, Any] | None], int, int, GeneralSettings | None]:
     """Load everything `resolve_auto_delete_policy` needs, in bulk.
 
-    Returns the enabled-rule action map plus the two global delay defaults, so
-    callers can resolve a deadline per candidate without a query each.
+    Returns enabled-rule actions, the global delay defaults and their settings
+    row so callers can resolve a deadline per candidate without extra queries.
     """
     settings_row = (await db.execute(select(GeneralSettings))).scalars().first()
     movie_delay_days = settings_row.auto_delete_movie_delay_days if settings_row else 14
@@ -550,7 +552,7 @@ async def _load_auto_delete_context(
             else []
         )
     }
-    return rule_actions_by_id, movie_delay_days, series_delay_days
+    return rule_actions_by_id, movie_delay_days, series_delay_days, settings_row
 
 
 def _skip_auto_delete_candidate(
@@ -574,6 +576,7 @@ async def _select_auto_delete_eligible_candidate_ids(
     pressure_rules: set[int] | None = None,
     only_id: int | None = None,
     media_type: MediaType | None = None,
+    pressure_review: bool = False,
 ) -> tuple[list[int], int, int]:
     async with async_db() as db:
         query = select(ReclaimCandidate)
@@ -589,11 +592,19 @@ async def _select_auto_delete_eligible_candidate_ids(
             rule_actions_by_id,
             movie_delay_days,
             series_delay_days,
+            _,
         ) = await _load_auto_delete_context(
             db,
             (candidate.matched_rule_ids for candidate in candidates),
             include_pressure_rules=pressure_rules is not None,
         )
+        if pressure_review:
+            assert pressure_rules is not None
+            rule_actions_by_id = {
+                rule_id: {**action, "auto_delete_delay_days": 0}
+                for rule_id, action in rule_actions_by_id.items()
+                if rule_id in pressure_rules and action
+            }
 
         now = datetime.now(UTC)
         holds = await load_candidate_blockers(db, now)
@@ -5428,6 +5439,7 @@ async def _build_leaving_soon_expected_item_ids(
     candidate_rows = (
         await db.execute(
             select(
+                ReclaimCandidate.id,
                 ReclaimCandidate.media_type,
                 ReclaimCandidate.movie_id,
                 ReclaimCandidate.movie_version_id,
@@ -5467,9 +5479,12 @@ async def _build_leaving_soon_expected_item_ids(
         rule_actions_by_id,
         movie_delay_days,
         series_delay_days,
+        settings_row,
     ) = await _load_auto_delete_context(
         db, (row.matched_rule_ids for row in candidate_rows)
     )
+    pressure_rules = pressure_rule_ids(settings_row)
+    reviewed_deadlines = await pressure_review_deadlines(db, settings_row)
 
     movie_candidate_version_ids: set[int] = set()
     movie_candidate_ids: set[int] = set()
@@ -5489,7 +5504,7 @@ async def _build_leaving_soon_expected_item_ids(
         # `eligible_at` stays meaningful when auto-delete is not configured for
         # the candidate: it degrades to created_at + the global delay, which
         # still orders oldest-candidate-first rather than arbitrarily.
-        deadline = resolve_auto_delete_policy(
+        policy = resolve_auto_delete_policy(
             media_type=media_type,
             matched_rule_ids=row.matched_rule_ids or [],
             created_at=row.created_at,
@@ -5499,7 +5514,19 @@ async def _build_leaving_soon_expected_item_ids(
             rule_actions_by_id=rule_actions_by_id,
             movie_delay_days=movie_delay_days,
             series_delay_days=series_delay_days,
-        ).eligible_at
+        )
+        reviewed_deadline = reviewed_deadlines.get(row.id)
+        if (
+            pressure_rules.intersection(row.matched_rule_ids or [])
+            and not policy.is_configured
+        ):
+            if reviewed_deadline is None:
+                continue
+            deadline = reviewed_deadline
+        elif reviewed_deadline is not None and policy.is_enabled:
+            deadline = min(policy.eligible_at, reviewed_deadline)
+        else:
+            deadline = policy.eligible_at
         if media_type == MediaType.MOVIE:
             if row.movie_id is not None:
                 movie_candidate_ids.add(int(row.movie_id))
@@ -9038,7 +9065,9 @@ async def _storage_pressure_order(
         "sonarr": MediaType.SERIES,
     }.get(policy.source.service_type)
     eligible_ids, _, _ = await _select_auto_delete_eligible_candidate_ids(
-        pressure_rules=rule_ids, media_type=media_type
+        pressure_rules=rule_ids,
+        media_type=media_type,
+        pressure_review=policy.review_days > 0,
     )
     revalidation = await _revalidate_auto_delete_candidate_ids(
         eligible_ids, pressure_rules=rule_ids
@@ -9133,11 +9162,17 @@ async def _run_storage_pressure(
         initial = await read_pressure_disk(policy.source)
     except Exception as exc:
         LOG.warning(f"Storage pressure cleanup could not measure its filesystem: {exc}")
+        if policy.review_days:
+            await _save_pressure_review(policy)
         return {**run, "reason": "disk_unavailable"}
     run.update(before_free_bytes=initial.free, after_free_bytes=initial.free)
     if policy.unit == "gib" and policy.target > initial.total / GIB:
+        if policy.review_days:
+            await _save_pressure_review(policy)
         return {**run, "reason": "target_exceeds_capacity"}
     if initial.value(policy.unit) >= policy.start:
+        if policy.review_days:
+            await _save_pressure_review(policy)
         return {**run, "reason": "above_start_threshold"}
 
     if control is not None and control.stop_requested:
@@ -9148,13 +9183,29 @@ async def _run_storage_pressure(
     if control is not None and control.stop_requested:
         return {**run, "reason": "stopped_by_admin"}
     if run["unverified"]:
+        if policy.review_days:
+            await _save_pressure_review(policy)
         return {**run, "reason": "queue_unverified"}
-    for target in targets:
+    review = (
+        await _save_pressure_review(policy, initial, targets)
+        if policy.review_days
+        else {}
+    )
+    for index, target in enumerate(targets):
         if control is not None and control.stop_requested:
             return {**run, "reason": "stopped_by_admin"}
+        if policy.review_days:
+            entry = review.get(str(target.candidate_id))
+            if entry is None:
+                continue
+            if ensure_utc(datetime.fromisoformat(entry["delete_at"])) > datetime.now(
+                UTC
+            ):
+                return {**run, "reason": "waiting_for_review"}
         eligible, _, _ = await _select_auto_delete_eligible_candidate_ids(
             pressure_rules=set(policy.rule_ids),
             only_id=target.candidate_id,
+            pressure_review=policy.review_days > 0,
         )
         if not eligible:
             continue
@@ -9172,6 +9223,8 @@ async def _run_storage_pressure(
             return {**run, "reason": "disk_unavailable", "after_free_bytes": None}
         run["after_free_bytes"] = before.free
         if before.value(policy.unit) >= policy.target:
+            if policy.review_days:
+                await _save_pressure_review(policy)
             return {**run, "reason": "target_reached"}
         dispatch = _PressureDispatch(
             policy,
@@ -9186,6 +9239,8 @@ async def _run_storage_pressure(
                 [target.candidate_id], approved_by="system:storage-pressure"
             )
         except _PressureTargetReached as exc:
+            if policy.review_days:
+                await _save_pressure_review(policy)
             return {
                 **run,
                 "reason": "target_reached",
@@ -9236,10 +9291,16 @@ async def _run_storage_pressure(
                 return {**run, "reason": "disk_unavailable", "after_free_bytes": None}
             run["after_free_bytes"] = after.free
             if after.value(policy.unit) >= policy.target:
+                if policy.review_days:
+                    await _save_pressure_review(policy)
                 return {**run, "reason": "target_reached"}
             if control is not None and control.stop_requested:
                 return {**run, "reason": "stopped_by_admin"}
             if after.free > before.free:
+                if policy.review_days:
+                    review = await _save_pressure_review(
+                        policy, after, targets[index + 1 :]
+                    )
                 break
         else:
             return {**run, "reason": "no_space_reclaimed"}
@@ -9249,12 +9310,39 @@ async def _run_storage_pressure(
         after = await _measure_pressure_disk(policy, initial)
     except PressureUnavailable:
         return {**run, "reason": "disk_unavailable", "after_free_bytes": None}
+    if policy.review_days and after.value(policy.unit) >= policy.target:
+        await _save_pressure_review(policy)
     reason = (
         "target_reached"
         if after.value(policy.unit) >= policy.target
         else "eligible_targets_exhausted"
     )
     return {**run, "reason": reason, "after_free_bytes": after.free}
+
+
+async def _save_pressure_review(
+    policy: StoragePressurePolicy,
+    disk: PressureDisk | None = None,
+    targets: Sequence[PressureTarget] = (),
+) -> dict[str, Any]:
+    async with async_db() as db:
+        settings_row = await db.scalar(select(GeneralSettings).limit(1))
+        if settings_row is None or pressure_policy(settings_row) != policy:
+            raise PressureUnavailable(
+                "The storage pressure policy changed during cleanup"
+            )
+        previous = settings_row.storage_pressure_review or {}
+        selection = (
+            pressure_review_selection(
+                policy, disk, targets, previous, datetime.now(UTC)
+            )
+            if disk
+            else {}
+        )
+        if selection != previous:
+            settings_row.storage_pressure_review = selection or None
+            await db.commit()
+    return selection
 
 
 async def _run_storage_pressure_if_enabled() -> None:
@@ -9280,7 +9368,23 @@ async def _run_storage_pressure_if_enabled() -> None:
             settings_row = await db.scalar(select(GeneralSettings).limit(1))
             if settings_row:
                 settings_row.storage_pressure_last_run = result
+                if policy.review_days and result["reason"] in {
+                    "cleanup_failed",
+                    "disk_unavailable",
+                    "eligibility_unavailable",
+                    "verification_failed",
+                    "rule_changed",
+                    "deletion_unverified",
+                }:
+                    settings_row.storage_pressure_review = None
                 await db.commit()
+    if policy.review_days:
+        await _reconcile_leaving_soon_after_candidate_actions()
+        try:
+            async with async_db() as db:
+                await warn_requesters_before_deletion(db)
+        except Exception as exc:
+            LOG.error(f"Error sending disk-pressure review warnings: {exc}")
     LOG.info(f"Storage pressure cleanup completed: {result}")
     if result.get("deleted"):
         await reconcile_candidate_arr_tags("storage pressure cleanup")
@@ -15579,7 +15683,9 @@ async def _delete_verified_pressure_target(
             "The selected target or its files changed before deletion"
         )
     eligible, _, _ = await _select_auto_delete_eligible_candidate_ids(
-        pressure_rules=set(dispatch.authorizing_rules), only_id=target.candidate_id
+        pressure_rules=set(dispatch.authorizing_rules),
+        only_id=target.candidate_id,
+        pressure_review=policy.review_days > 0,
     )
     if not eligible:
         raise _PressureTargetIneligible

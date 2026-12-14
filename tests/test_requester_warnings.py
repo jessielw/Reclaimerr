@@ -34,6 +34,7 @@ from backend.enums import (
     UserRole,
 )
 from backend.models.services.seerr import SeerrUser
+from backend.models.storage import StoragePressurePolicy, StoragePressureSource
 from backend.services import requester_warnings
 from backend.services.notifications import _notification_type_to_field
 from backend.services.seerr_cache import SeerrRequestSnapshot
@@ -188,6 +189,57 @@ def test_a_mapped_requester_is_warned_once_across_two_scans(
     assert message.startswith("Dune (2021) will be deleted on October 13, 2026.")
     assert context["media_title"] == "Dune (2021)"
     assert (first.warned_candidates, second.warned_candidates) == (1, 0)
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_pressure_only_requester_warning_uses_the_selected_deadline(
+    monkeypatch, selected
+):
+    async def add_series(db: AsyncSession, _movie_rule: ReclaimRule) -> None:
+        series = Series(title="Severance", tmdb_id=95396, year=2022)
+        rule = ReclaimRule(
+            name="Pressure",
+            media_type=MediaType.SERIES,
+            target_scope="series",
+            action={"auto_delete_enabled": True},
+        )
+        db.add_all([series, rule])
+        await db.flush()
+        candidate = ReclaimCandidate(
+            media_type=MediaType.SERIES,
+            series_id=series.id,
+            matched_rule_ids=[rule.id],
+            matched_criteria={},
+            reason="pressure",
+            auto_delete_timer_started_at=NOW - timedelta(days=30),
+        )
+        db.add(candidate)
+        await db.flush()
+        settings = await db.scalar(select(GeneralSettings))
+        settings.storage_pressure_policy = StoragePressurePolicy(
+            enabled=True,
+            source=StoragePressureSource(service_type="local", path="/media"),
+            unit="gib",
+            start=10,
+            target=20,
+            rule_ids=[rule.id],
+            review_days=2,
+        ).model_dump(mode="json")
+        if selected:
+            settings.storage_pressure_review = {
+                str(candidate.id): {
+                    "fingerprint": "test",
+                    "delete_at": (NOW + timedelta(days=2)).isoformat(),
+                }
+            }
+
+    snapshot = _snapshot({"1:7": BOB}, {(MediaType.SERIES, 95396): {"1:7"}})
+    harness = Harness(monkeypatch, snapshot)
+    first, second = harness.run(scans=2, extra=add_series)
+    assert (first.warned_candidates, second.warned_candidates) == (int(selected), 0)
+    assert len(harness.sent) == int(selected)
+    if selected:
+        assert "October 11, 2026" in harness.sent[0][1]
 
 
 def test_an_unmapped_requester_is_skipped_and_counted(

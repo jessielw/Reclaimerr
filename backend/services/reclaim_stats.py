@@ -30,6 +30,7 @@ from backend.services.scheduled_deletions import (
     blocking_schedule,
     inventory_cache,
 )
+from backend.services.storage_pressure import pressure_review_deadlines
 
 # Auto-delete states that end in a deletion or move without anyone acting.
 SCHEDULED_AUTO_DELETE_STATES = frozenset({"scheduled", "eligible", "postponed"})
@@ -96,6 +97,7 @@ class AutoDeleteInputs:
     rule_actions_by_id: dict[int, dict[str, Any] | None]
     movie_delay_days: int
     series_delay_days: int
+    settings: GeneralSettings | None
 
 
 async def load_auto_delete_inputs(
@@ -122,6 +124,7 @@ async def load_auto_delete_inputs(
         series_delay_days=(
             settings_row.auto_delete_series_delay_days if settings_row else 7
         ),
+        settings=settings_row,
     )
 
 
@@ -151,7 +154,8 @@ async def next_auto_delete_at(
         ),
     )
     resolved_now = now or datetime.now(UTC)
-    deadlines = list(manual_deadlines)
+    reviewed = await pressure_review_deadlines(db, inputs.settings)
+    deadlines = [*manual_deadlines, *reviewed.values()]
     manual_cache = await inventory_cache(db, candidates, manual_schedules)
     for candidate in candidates:
         if await blocking_schedule(db, candidate, manual_schedules, manual_cache):

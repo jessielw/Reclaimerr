@@ -35,6 +35,7 @@ from backend.services.scheduled_deletions import (
     schedule_execution_state,
     scheduled_media_server_items,
 )
+from backend.services.storage_pressure import pressure_review_deadlines
 
 
 async def _load_leaving_soon_items(
@@ -63,17 +64,17 @@ async def _load_leaving_soon_items(
     schedules = await active_schedules(db)
     cache = await inventory_cache(db, [row.ReclaimCandidate for row in rows], schedules)
     now = datetime.now(UTC)
+    reviewed_deadlines = await pressure_review_deadlines(db, inputs.settings)
     items: list[LeavingSoonItem] = []
     for candidate, movie, version, series, season, episode in rows:
         actions = [
             inputs.rule_actions_by_id.get(rule_id) or {}
             for rule_id in (candidate.matched_rule_ids or [])
         ]
-        if any(
+        changes_profile = any(
             action.get("arr_action") == ARR_ACTION_CHANGE_QUALITY_PROFILE
             for action in actions
-        ):
-            continue
+        )
         policy = resolve_auto_delete_policy(
             media_type=candidate.media_type,
             matched_rule_ids=candidate.matched_rule_ids or [],
@@ -86,7 +87,23 @@ async def _load_leaving_soon_items(
             series_delay_days=inputs.series_delay_days,
             now=now,
         )
-        if not policy.is_enabled or policy.state not in SCHEDULED_AUTO_DELETE_STATES:
+        ordinary_scheduled = (
+            not changes_profile
+            and policy.is_enabled
+            and policy.state in SCHEDULED_AUTO_DELETE_STATES
+        )
+        reviewed_deadline = reviewed_deadlines.get(candidate.id)
+        if reviewed_deadline is not None and (
+            not ordinary_scheduled or reviewed_deadline < policy.eligible_at
+        ):
+            uses_pressure_review = True
+            deadline = reviewed_deadline
+            state = "scheduled" if deadline > now else "eligible"
+        elif ordinary_scheduled:
+            uses_pressure_review = False
+            deadline = policy.eligible_at
+            state = policy.state
+        else:
             continue
         media = movie if candidate.media_type is MediaType.MOVIE else series
         if media is None:
@@ -129,12 +146,13 @@ async def _load_leaving_soon_items(
                 tmdb_id=media.tmdb_id,
                 size_bytes=size,
                 delete_operation="move"
-                if any(
+                if not uses_pressure_review
+                and any(
                     action.get("move_instead_of_delete") is True for action in actions
                 )
                 else "delete",
-                delete_at=ensure_utc(policy.eligible_at),
-                state=policy.state,
+                delete_at=ensure_utc(deadline),
+                state=state,
             )
         )
     for schedule in schedules:

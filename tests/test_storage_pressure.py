@@ -107,8 +107,9 @@ def _target(id, day):
 def test_pressure_stops_at_measured_target_or_unavailable_disk(
     monkeypatch, policy, readings, expected, reason
 ):
-    async def select_current(*, pressure_rules, only_id):
+    async def select_current(*, pressure_rules, only_id, pressure_review):
         assert pressure_rules == {1}
+        assert pressure_review is False
         return [only_id], 0, 0
 
     async def revalidate(ids, *, pressure_rules):
@@ -146,6 +147,90 @@ def test_pressure_stops_at_measured_target_or_unavailable_disk(
     assert result["deleted"] == len(expected)
     if reason == "target_reached":
         assert result["after_free_bytes"] == 810 * GIB
+
+
+def test_pressure_review_persists_and_resizes_before_deletion(monkeypatch, policy):
+    policy = policy.model_copy(update={"review_days": 2, "start": 649, "target": 650})
+    targets = [_target(1, 1), _target(2, 2), _target(3, 3)]
+    measure = AsyncMock(return_value=_disk(647))
+    delete = AsyncMock(return_value=CandidateOperationResult(succeeded=1))
+    monkeypatch.setattr(cleanup, "read_pressure_disk", measure)
+    monkeypatch.setattr(
+        cleanup, "_storage_pressure_order", AsyncMock(return_value=(targets, 0))
+    )
+    monkeypatch.setattr(cleanup, "delete_specific_candidates", delete)
+    select_eligible = AsyncMock(return_value=([1], 0, 0))
+    monkeypatch.setattr(
+        cleanup, "_select_auto_delete_eligible_candidate_ids", select_eligible
+    )
+    monkeypatch.setattr(
+        cleanup,
+        "_revalidate_auto_delete_candidate_ids",
+        AsyncMock(
+            return_value=cleanup._AutoDeleteRevalidationResult(
+                [1], authorizing_rules={1: {1: "revision"}}
+            )
+        ),
+    )
+
+    async def run():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+        monkeypatch.setattr(cleanup, "async_db", session_factory)
+
+        async def selection():
+            async with session_factory() as db:
+                settings = await db.scalar(select(GeneralSettings))
+                return settings.storage_pressure_review
+
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with session_factory.begin() as db:
+                db.add(
+                    GeneralSettings(
+                        storage_pressure_policy=policy.model_dump(mode="json")
+                    )
+                )
+
+            assert (await cleanup._run_storage_pressure(policy))[
+                "reason"
+            ] == "waiting_for_review"
+            original = await selection()
+            assert list(original) == ["1", "2", "3"]
+            assert datetime.fromisoformat(original["1"]["delete_at"]) > datetime.now(
+                UTC
+            )
+            delete.assert_not_awaited()
+
+            measure.return_value = _disk(648)
+            assert (await cleanup._run_storage_pressure(policy))[
+                "reason"
+            ] == "waiting_for_review"
+            assert await selection() == {key: original[key] for key in ("1", "2")}
+
+            async with session_factory.begin() as db:
+                settings = await db.scalar(select(GeneralSettings))
+                saved = settings.storage_pressure_review
+                due = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+                settings.storage_pressure_review = {
+                    **saved,
+                    "1": {**saved["1"], "delete_at": due},
+                }
+
+            measure.side_effect = [_disk(648), _disk(648), _disk(650)]
+            assert (await cleanup._run_storage_pressure(policy))[
+                "reason"
+            ] == "target_reached"
+            delete.assert_awaited_once_with([1], approved_by="system:storage-pressure")
+            select_eligible.assert_awaited_once_with(
+                pressure_rules={1}, only_id=1, pressure_review=True
+            )
+            assert await selection() is None
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
 
 
 def test_uncertain_removal_stops_before_next_candidate(monkeypatch, policy):
@@ -411,7 +496,7 @@ def test_paused_pressure_rule_keeps_ordinary_batch_and_routing_independent(
                     media_type=MediaType.MOVIE,
                     action={
                         "auto_delete_enabled": True,
-                        "auto_delete_delay_days": 0,
+                        "auto_delete_delay_days": 14,
                         "radarr_service_config_ids": [1],
                     },
                 )
@@ -451,7 +536,7 @@ def test_paused_pressure_rule_keeps_ordinary_batch_and_routing_independent(
                 ordinary = await candidate_status_payload(session, both)
                 assert paused["auto_delete_state"] == "disk_pressure_paused"
                 assert not paused["auto_delete_is_eligible"]
-                assert paused["auto_delete_eligible_at"] == old
+                assert paused["auto_delete_eligible_at"] == old + timedelta(days=14)
                 assert ordinary["auto_delete_state"] == "eligible"
                 settings.storage_pressure_policy = policy.model_copy(
                     update={"rule_ids": [pressure_rule.id]}
@@ -464,6 +549,20 @@ def test_paused_pressure_rule_keeps_ordinary_batch_and_routing_independent(
             assert (await cleanup._select_auto_delete_eligible_candidate_ids())[0] == [
                 both.id
             ]
+            pressure_rules = {pressure_rule.id}
+            assert (
+                await cleanup._select_auto_delete_eligible_candidate_ids(
+                    pressure_rules=pressure_rules,
+                    only_id=pressure_candidate.id,
+                )
+            )[0] == []
+            assert (
+                await cleanup._select_auto_delete_eligible_candidate_ids(
+                    pressure_rules=pressure_rules,
+                    only_id=pressure_candidate.id,
+                    pressure_review=True,
+                )
+            )[0] == [pressure_candidate.id]
 
             async def delete(ids, *, approved_by):
                 assert ids == [both.id]

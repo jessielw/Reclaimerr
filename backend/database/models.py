@@ -430,6 +430,9 @@ class GeneralSettings(Base):
     storage_pressure_last_run: Mapped[dict[str, Any] | None] = mapped_column(
         JSON, default=None
     )
+    storage_pressure_review: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, default=None
+    )
 
     # cleanup and tagging settings
     worker_poll_min_seconds: Mapped[float | None] = mapped_column(Float, default=None)
