@@ -764,7 +764,11 @@ def _compose_body(
                 ),
                 ("Type", _humanize(context.get("media_type"))),
                 ("Scope", context.get("scope")),
-                ("Requested by", context.get("actor")),
+                (
+                    "Requested for" if context.get("submitted_by") else "Requested by",
+                    context.get("actor"),
+                ),
+                ("Submitted by", context.get("submitted_by")),
                 (
                     "Request",
                     _request_label(

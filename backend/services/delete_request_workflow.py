@@ -652,6 +652,8 @@ async def build_delete_request_response(
         status=request.status,
         reviewed_by_user_id=request.reviewed_by_user_id,
         reviewed_by_username=reviewed_by_username,
+        submitted_by_api_token_id=request.submitted_by_api_token_id,
+        submitted_by_api_token_name=request.submitted_by_api_token_name,
         reviewed_by_api_token_id=request.reviewed_by_api_token_id,
         reviewed_by_api_token_name=request.reviewed_by_api_token_name,
         reviewed_at=to_utc_isoformat(request.reviewed_at),
