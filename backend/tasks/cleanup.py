@@ -85,6 +85,7 @@ from backend.core.rule_engine import (
     USER_SCOPED_PLAYBACK_FIELDS,
     WATCH_COMPLETION_RULE_FIELDS,
     ArrRuleDataResolver,
+    ArrTagRuleDataResolver,
     CollectionSiblingRuleDataResolver,
     DiskStatsResolver,
     FavoritesRuleDataResolver,
@@ -1875,7 +1876,7 @@ async def _refresh_arr_tags_for_rules(
     *,
     sonarr_series_snapshot: _SonarrSeriesSnapshot | None = None,
 ) -> None:
-    """Refresh arr_tags on Movie/Series rows for tag labels referenced by active rules.
+    """Refresh aggregate tags and prepare instance-specific tags for active rules.
 
     Steps:
     1. Collect the distinct tag labels used in arr.tags conditions across all rules.
@@ -1883,15 +1884,18 @@ async def _refresh_arr_tags_for_rules(
        its presence triggers a full refresh of the arr's whole tag catalog instead.
     2. Per arr client: fetch items + tag catalog and resolve tag IDs to labels.
     3. Map arr item IDs -> DB IDs via MovieArrRef / SeriesArrRef.
-    4. Write the confirmed labels to each ref reachable from a successfully refreshed
-       config, in one of two modes:
+    4. Keep tags by config for rules with explicit ARR targets. Update the aggregate
+       tags on Movie/Series rows in one of two modes:
        - Full refresh (a pattern condition is present): replace arr_tags outright with
          the confirmed labels, since every label the arrs report for the item is known.
        - Exact-match only: patch arr_tags, stripping just the rule-relevant labels and
          re-adding only the ones confirmed present, leaving unrelated labels alone.
-    Failed config fetches are non-destructive in both modes: a ref reachable from any
-    failed config is excluded from the write, so its existing DB tags are preserved.
+    Aggregate tags are preserved for items linked to a failed config. A scoped rule
+    sees unknown tags if any of its selected configs could not be refreshed.
     """
+    scoped_tags = ArrTagRuleDataResolver()
+    scoped_tags.activate()
+
     movie_rules = [
         r for r in rules if normalize_rule_target(r) in {TARGET_MOVIE_VERSION}
     ]
@@ -1905,11 +1909,27 @@ async def _refresh_arr_tags_for_rules(
     series_tag_labels = _collect_arr_tag_labels(series_rules)
     movie_needs_full_refresh = _has_non_exact_arr_tag_condition(movie_rules)
     series_needs_full_refresh = _has_non_exact_arr_tag_condition(series_rules)
+    scoped_radarr_ids = {
+        config_id
+        for rule in movie_rules
+        if collect_rule_conditions(rule.definition, field="arr.tags")
+        for config_id in get_arr_service_config_ids(rule.action, "radarr")
+    }
+    scoped_sonarr_ids = {
+        config_id
+        for rule in series_rules
+        if collect_rule_conditions(rule.definition, field="arr.tags")
+        for config_id in get_arr_service_config_ids(rule.action, "sonarr")
+    }
 
     # A pattern condition cannot name the labels it will match, so the whole
     # catalog is refreshed for that media type instead of a filtered subset.
-    movie_tags_wanted = bool(movie_tag_labels) or movie_needs_full_refresh
-    series_tags_wanted = bool(series_tag_labels) or series_needs_full_refresh
+    movie_tags_wanted = (
+        bool(movie_tag_labels or scoped_radarr_ids) or movie_needs_full_refresh
+    )
+    series_tags_wanted = (
+        bool(series_tag_labels or scoped_sonarr_ids) or series_needs_full_refresh
+    )
 
     if not movie_tags_wanted and not series_tags_wanted:
         return
@@ -1965,17 +1985,31 @@ async def _refresh_arr_tags_for_rules(
                     else movie_tag_labels
                 )
                 movie_refreshed_labels |= effective_labels
+                scoped_labels = None
+                if config_id in scoped_radarr_ids:
+                    scoped_labels = scoped_tags.tags_by_config[
+                        ("radarr", config_id)
+                    ] = {}
                 label_to_arr_ids = _collect_arr_item_ids_by_label(
                     items=all_movies,
                     tags=tag_list,
-                    wanted_labels=effective_labels,
+                    wanted_labels=(
+                        _all_catalog_labels(tag_list)
+                        if scoped_labels is not None
+                        else effective_labels
+                    ),
                 )
                 arr_to_db = arr_to_db_by_config.get(config_id, {})
                 for label, arr_ids in label_to_arr_ids.items():
                     for arr_id in arr_ids:
                         db_id = arr_to_db.get(arr_id)
                         if db_id is not None:
-                            movie_label_additions.setdefault(db_id, set()).add(label)
+                            if scoped_labels is not None:
+                                scoped_labels.setdefault(db_id, set()).add(label)
+                            if label in effective_labels:
+                                movie_label_additions.setdefault(db_id, set()).add(
+                                    label
+                                )
 
             # apply only to refs we successfully refreshed, and never touch rows tied to a failed config.
             successful_db_movie_ids = {
@@ -2074,17 +2108,31 @@ async def _refresh_arr_tags_for_rules(
                     else series_tag_labels
                 )
                 series_refreshed_labels |= effective_labels
+                scoped_labels = None
+                if config_id in scoped_sonarr_ids:
+                    scoped_labels = scoped_tags.tags_by_config[
+                        ("sonarr", config_id)
+                    ] = {}
                 label_to_arr_ids = _collect_arr_item_ids_by_label(
                     items=all_series,
                     tags=tag_list,
-                    wanted_labels=effective_labels,
+                    wanted_labels=(
+                        _all_catalog_labels(tag_list)
+                        if scoped_labels is not None
+                        else effective_labels
+                    ),
                 )
                 arr_to_db = sonarr_arr_to_db_by_config.get(config_id, {})
                 for label, arr_ids in label_to_arr_ids.items():
                     for arr_id in arr_ids:
                         db_id = arr_to_db.get(arr_id)
                         if db_id is not None:
-                            series_label_additions.setdefault(db_id, set()).add(label)
+                            if scoped_labels is not None:
+                                scoped_labels.setdefault(db_id, set()).add(label)
+                            if label in effective_labels:
+                                series_label_additions.setdefault(db_id, set()).add(
+                                    label
+                                )
 
             successful_db_series_ids = {
                 db_id

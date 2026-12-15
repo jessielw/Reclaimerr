@@ -18,6 +18,7 @@ from backend.core.playback_history_fields import (
     HISTORY_FIELD_LABELS,
     HISTORY_RULE_FIELDS,
 )
+from backend.core.rule_actions import ArrServiceName, get_arr_service_config_ids
 from backend.core.seerr_identity import is_qualified_seerr_user_id
 from backend.core.utils.filesystem import (
     mapped_path_variants,
@@ -1716,6 +1717,36 @@ class SonarrSeasonAirState:
         return self.finale_aired_at is not None and not self.has_unaired_episodes
 
 
+class ArrTagRuleDataResolver:
+    """Instance-specific tags fetched for the current rule evaluation run."""
+
+    _ctx: ContextVar[ArrTagRuleDataResolver | None] = ContextVar(
+        "arr_tag_rule_data_resolver", default=None
+    )
+
+    def __init__(self) -> None:
+        self.tags_by_config: dict[tuple[ArrServiceName, int], dict[int, set[str]]] = {}
+
+    def activate(self) -> None:
+        self._ctx.set(self)
+
+    @classmethod
+    def resolve(
+        cls, service: ArrServiceName, config_ids: list[int], media_id: int
+    ) -> object:
+        snapshot = cls._ctx.get()
+        if snapshot is None:
+            return RULE_VALUE_UNAVAILABLE
+
+        tags: set[str] = set()
+        for config_id in config_ids:
+            tags_by_media = snapshot.tags_by_config.get((service, config_id))
+            if tags_by_media is None:
+                return RULE_VALUE_UNAVAILABLE
+            tags.update(tags_by_media.get(media_id, ()))
+        return sorted(tags)
+
+
 class PlaybackHistoryResolver:
     """Holds provider-neutral playback aggregates for one rule evaluation run."""
 
@@ -2204,7 +2235,7 @@ def evaluate_advanced_rule(
 
     compute_disk = _rule_uses_disk_fields(definition)
     context = _build_context(
-        target_scope, movie, version, series, season, episode, compute_disk
+        target_scope, movie, version, series, season, episode, compute_disk, rule
     )
     matched: dict[str, Any] = {}
     reasons: list[dict[str, Any]] = []
@@ -2258,6 +2289,7 @@ def evaluate_advanced_rule_state(
         season,
         episode,
         _rule_uses_disk_fields(definition),
+        rule,
     )
     if current_scan.get() is not None:
         context["_support_conditions"] = {}
@@ -2306,6 +2338,7 @@ def explain_advanced_rule(
         season,
         episode,
         _rule_uses_disk_fields(definition),
+        rule,
     )
     context["_support_conditions"] = {}
 
@@ -2799,6 +2832,15 @@ def _has_enabled_condition(node: dict[str, Any]) -> bool:
     )
 
 
+def _arr_tags_for_rule(
+    rule: ReclaimRule | None, service: ArrServiceName, media: Movie | Series
+) -> object:
+    config_ids = get_arr_service_config_ids(rule.action if rule else None, service)
+    if config_ids:
+        return ArrTagRuleDataResolver.resolve(service, config_ids, media.id)
+    return media.arr_tags or []
+
+
 def _build_context(
     target_scope: str,
     movie: Movie | None,
@@ -2807,6 +2849,7 @@ def _build_context(
     season: Season | None,
     episode: Episode | None = None,
     compute_disk: bool = True,
+    rule: ReclaimRule | None = None,
 ) -> dict[str, Any]:
     """Build the context dictionary for evaluating a rule against a specific target scope."""
     now = datetime.now(UTC)
@@ -2946,7 +2989,7 @@ def _build_context(
             "video.color_transfer": version.video_color_transfer,
             "video.color_primaries": version.video_color_primaries,
             "media.duration": version.duration,
-            "arr.tags": movie.arr_tags or [],
+            "arr.tags": _arr_tags_for_rule(rule, "radarr", movie),
             "arr.movie_ids": (
                 _arr_resolver.movie_ids(movie.id)
                 if _arr_resolver
@@ -3130,7 +3173,7 @@ def _build_context(
             "video.height": series.max_video_height,
             "audio.channels": series.max_audio_channels,
             "subtitle.languages": series.subtitle_languages,
-            "arr.tags": series.arr_tags or [],
+            "arr.tags": _arr_tags_for_rule(rule, "sonarr", series),
             "arr.series_ids": (
                 _arr_resolver.series_ids(series.id)
                 if _arr_resolver
@@ -3362,7 +3405,7 @@ def _build_context(
             "audio.channels": season.max_audio_channels,
             "audio.languages": season.audio_languages,
             "subtitle.languages": season.subtitle_languages,
-            "arr.tags": series.arr_tags or [],
+            "arr.tags": _arr_tags_for_rule(rule, "sonarr", series),
             "arr.series_ids": (
                 _arr_resolver.series_ids(series.id)
                 if _arr_resolver
@@ -3609,7 +3652,7 @@ def _build_context(
             "series.status": series.status,
             "series.tmdb_season_count": series.season_count,
             "series.library_season_count": _library_season_count(series),
-            "arr.tags": series.arr_tags or [],
+            "arr.tags": _arr_tags_for_rule(rule, "sonarr", series),
             "arr.series_ids": (
                 _arr_resolver.series_ids(series.id)
                 if _arr_resolver

@@ -1,6 +1,6 @@
 {
   "name": "reclaimerr-web",
-  "version": "0.6.26",
+  "version": "0.6.27",
   "type": "module",
   "scripts": {
     "test:unsaved-changes": "node --test tests/unsaved-changes.test.mjs",
