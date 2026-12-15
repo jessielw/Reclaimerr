@@ -114,6 +114,8 @@ Cleanup-candidate rules can target one or more Radarr or Sonarr instances. Recla
 
 Arr tag conditions combine tags from the selected instances. With no selection, they use tags from all instances. If a selected instance is unavailable, its tags are unknown and the tag condition cannot match.
 
+Candidate cards show the last synced tags from the instances selected by their matching rules. A card that groups several candidates can show tags from each candidate's instances. Media Details shows the last synced tags from all enabled instances. Run Sync Media after upgrading to populate these tags for existing items.
+
 When automatic deletion is enabled for a rule, the rule can also override the review period. Leave the override empty to inherit the default movie or TV delay. Values from `0` through `3650` days are supported, with `0` meaning immediately eligible. When multiple auto-delete-enabled cleanup rules match the same item, Reclaimerr uses the longest applicable delay so a shorter rule cannot reduce another rule's review period.
 
 ## Target Scopes
@@ -665,6 +667,8 @@ Plex playback fields, including playback-user rules, require Tautulli or a Plex-
 If no applicable source is configured, a native snapshot refresh fails, an import request fails, or an item cannot be observed through an available source, playback values are unknown. Unknown values cannot create cleanup candidates. Existing automated protections are preserved until the affected playback rule can be evaluated again.
 
 Immediately before automatic deletion, eligible candidates whose matched rules use playback fields are checked again against freshly refreshed data. An item that was watched after becoming a candidate, or whose playback state cannot be observed safely, is not authorized for deletion by that playback rule.
+
+Automatic deletion also rechecks Arr tag conditions. If a required instance is unavailable or a matched tag rule stops matching, scheduled retention skips the candidate. A later check can confirm the tags, or the next cleanup scan can update which rules match.
 
 ## Import and Export
 

@@ -1724,26 +1724,44 @@ class ArrTagRuleDataResolver:
         "arr_tag_rule_data_resolver", default=None
     )
 
-    def __init__(self) -> None:
-        self.tags_by_config: dict[tuple[ArrServiceName, int], dict[int, set[str]]] = {}
+    def __init__(self, *, require_fresh: bool = False) -> None:
+        self.require_fresh = require_fresh
+        self.unscoped_config_ids: dict[ArrServiceName, set[int]] = {}
+        self.tags_by_config: dict[
+            tuple[ArrServiceName, int], dict[int, set[str] | None]
+        ] = {}
 
     def activate(self) -> None:
         self._ctx.set(self)
 
     @classmethod
     def resolve(
-        cls, service: ArrServiceName, config_ids: list[int], media_id: int
+        cls, service: ArrServiceName, config_ids: list[int], media: Movie | Series
     ) -> object:
         snapshot = cls._ctx.get()
+        if not config_ids and (snapshot is None or not snapshot.require_fresh):
+            return media.arr_tags or []
         if snapshot is None:
             return RULE_VALUE_UNAVAILABLE
 
+        required_configs = config_ids or snapshot.unscoped_config_ids.get(service)
+        if not required_configs:
+            return RULE_VALUE_UNAVAILABLE
+
         tags: set[str] = set()
-        for config_id in config_ids:
+        found_media = False
+        for config_id in required_configs:
             tags_by_media = snapshot.tags_by_config.get((service, config_id))
             if tags_by_media is None:
                 return RULE_VALUE_UNAVAILABLE
-            tags.update(tags_by_media.get(media_id, ()))
+            if media.id in tags_by_media:
+                media_tags = tags_by_media[media.id]
+                if media_tags is None:
+                    return RULE_VALUE_UNAVAILABLE
+                found_media = True
+                tags.update(media_tags)
+        if snapshot.require_fresh and not found_media:
+            return RULE_VALUE_UNAVAILABLE
         return sorted(tags)
 
 
@@ -2836,9 +2854,7 @@ def _arr_tags_for_rule(
     rule: ReclaimRule | None, service: ArrServiceName, media: Movie | Series
 ) -> object:
     config_ids = get_arr_service_config_ids(rule.action if rule else None, service)
-    if config_ids:
-        return ArrTagRuleDataResolver.resolve(service, config_ids, media.id)
-    return media.arr_tags or []
+    return ArrTagRuleDataResolver.resolve(service, config_ids, media)
 
 
 def _build_context(

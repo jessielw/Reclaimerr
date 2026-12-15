@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.28] - 2026-12-15
+
+### Fixed
+
+- Candidate cards show the last synced Arr tags from the Radarr or Sonarr instances selected by their matching rules. Media Details combines tags from all enabled instances. Sync Media populates the new per-instance data for existing items and clears deleted tags.
+- Approving a protection updates the displayed tags when Reclaimerr removes a managed Arr tag.
+- Automatic cleanup rechecks Arr tag conditions before deleting. If a tag rule no longer matches or its data is unavailable, cleanup holds the candidate until the rule can be verified or a scan updates the match.
+
 ## [0.6.27] - 2026-12-15
 
 ### Fixed

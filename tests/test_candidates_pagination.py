@@ -896,8 +896,8 @@ def test_get_candidates_includes_origin_metadata() -> None:
             charlie = await db_session.get(Series, ids["charlie_series_id"])
             assert alpha is not None
             assert charlie is not None
-            alpha.arr_tags = ["requested", "keep"]
-            charlie.arr_tags = ["anime"]
+            alpha.arr_tags = ["requested", "keep", "deleted"]
+            charlie.arr_tags = ["anime", "starred", "deleted"]
 
             radarr_config = ServiceConfig(
                 service_type=Service.RADARR,
@@ -913,6 +913,13 @@ def test_get_candidates_includes_origin_metadata() -> None:
                 name="Anime Sonarr",
                 enabled=True,
             )
+            other_sonarr = ServiceConfig(
+                service_type=Service.SONARR,
+                base_url="https://sonarr-hd.example",
+                api_key="sonarr-hd-key",
+                name="HD Sonarr",
+                enabled=True,
+            )
             seerr_config = ServiceConfig(
                 service_type=Service.SEERR,
                 base_url="https://seerr.example/seerr/",
@@ -920,8 +927,16 @@ def test_get_candidates_includes_origin_metadata() -> None:
                 name="Seerr",
                 enabled=True,
             )
-            db_session.add_all([radarr_config, sonarr_config, seerr_config])
+            db_session.add_all(
+                [radarr_config, sonarr_config, other_sonarr, seerr_config]
+            )
             await db_session.flush()
+            rule = await db_session.get(ReclaimRule, 1)
+            assert rule is not None
+            rule.action = {
+                **(rule.action or {}),
+                "sonarr_service_config_ids": [sonarr_config.id],
+            }
             db_session.add_all(
                 [
                     MovieArrRef(
@@ -930,6 +945,7 @@ def test_get_candidates_includes_origin_metadata() -> None:
                         arr_movie_id=11,
                         arr_title_slug="alpha-movie-101",
                         tmdb_id=alpha.tmdb_id,
+                        arr_tags=["requested", "keep"],
                     ),
                     SeriesArrRef(
                         series_id=charlie.id,
@@ -937,6 +953,14 @@ def test_get_candidates_includes_origin_metadata() -> None:
                         arr_series_id=22,
                         arr_title_slug="charlie-show",
                         tmdb_id=charlie.tmdb_id,
+                        arr_tags=["anime"],
+                    ),
+                    SeriesArrRef(
+                        series_id=charlie.id,
+                        service_config_id=other_sonarr.id,
+                        arr_series_id=22,
+                        tmdb_id=charlie.tmdb_id,
+                        arr_tags=["starred"],
                     ),
                 ]
             )
@@ -989,7 +1013,7 @@ def test_get_candidates_includes_origin_metadata() -> None:
 
             by_id = {item.id: item for item in response.items}
             alpha_entry = by_id[ids["alpha_candidate_id"]]
-            assert alpha_entry.arr_tags == ["requested", "keep"]
+            assert alpha_entry.arr_tags == ["keep", "requested"]
             assert [link.item_url for link in alpha_entry.seerr_links] == [
                 "https://seerr.example/seerr/movie/101"
             ]
@@ -1025,6 +1049,8 @@ def test_get_candidates_includes_origin_metadata() -> None:
 
             charlie_season = by_id[ids["charlie_candidate_ids"][1]]
             charlie_episode = by_id[ids["charlie_candidate_ids"][2]]
+            assert charlie_season.arr_tags == ["anime"]
+            assert charlie_episode.arr_tags == ["anime"]
             assert [item.display_name for item in charlie_season.seerr_requesters] == [
                 "Devon"
             ]
