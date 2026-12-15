@@ -25,14 +25,18 @@ from backend.database import Base
 from backend.database.models import (
     DeleteRequest,
     GeneralSettings,
+    Movie,
+    MovieArrRef,
+    MovieVersion,
     ProtectedMedia,
     ProtectionRequest,
     ReclaimCandidate,
     ReclaimRule,
+    ServiceConfig,
     TaskSchedule,
     User,
 )
-from backend.enums import MediaType, ScheduleType, Task, UserRole
+from backend.enums import MediaType, ScheduleType, Service, Task, UserRole
 from backend.models.cleanup import (
     RulePreviewMatchMetadata,
     RulePreviewMatchResult,
@@ -44,6 +48,7 @@ from backend.scheduler import (
     update_task_schedule,
 )
 from backend.services.playback_history import PlaybackRefreshResult
+from backend.tasks import cleanup
 from backend.tasks.cleanup import (
     _revalidate_auto_delete_candidate_ids,
     delete_cleanup_candidates,
@@ -838,6 +843,142 @@ def test_auto_delete_revalidation_rechecks_requester_watch_rules(monkeypatch):
         preview.assert_awaited_once()
         assert preview.await_args.kwargs["require_fresh"] is True
         assert preview.await_args.kwargs["target_ids_by_scope"] == {"season": {77}}
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scoped", [True, False])
+def test_auto_delete_revalidates_current_arr_tags(monkeypatch, scoped):
+    async def run() -> None:
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_maker = async_sessionmaker(engine, expire_on_commit=False)
+        monkeypatch.setattr(cleanup, "async_db", session_maker)
+        monkeypatch.setattr(cleanup, "_load_arr_disk_space", AsyncMock(return_value=[]))
+
+        async with session_maker() as db:
+            hd, uhd = [
+                ServiceConfig(
+                    service_type=Service.RADARR,
+                    name=quality,
+                    base_url=f"http://{quality}",
+                    api_key="key",
+                    enabled=True,
+                )
+                for quality in ("hd", "uhd")
+            ]
+            movie = Movie(title="A Movie", tmdb_id=123, size=100, arr_tags=["starred"])
+            db.add_all([hd, uhd, movie])
+            await db.flush()
+            version = MovieVersion(
+                movie_id=movie.id,
+                service=Service.PLEX,
+                service_item_id="movie",
+                service_media_id="uhd",
+                library_id="movies",
+                library_name="Movies",
+                path="/movies/a.mkv",
+                size=100,
+            )
+
+            def rule(name, field, operator, value, config_ids):
+                return ReclaimRule(
+                    name=name,
+                    media_type=MediaType.MOVIE,
+                    target_scope="movie_version",
+                    definition={
+                        "version": 1,
+                        "root": {
+                            "type": "group",
+                            "op": "and",
+                            "children": [
+                                {
+                                    "type": "condition",
+                                    "field": field,
+                                    "operator": operator,
+                                    "value": value,
+                                }
+                            ],
+                        },
+                    },
+                    action={
+                        "auto_delete_enabled": True,
+                        "radarr_service_config_ids": config_ids,
+                    },
+                )
+
+            tag_rule = rule(
+                "Keep starred",
+                "arr.tags",
+                "not_contains_any",
+                ["starred"],
+                [uhd.id] if scoped else [],
+            )
+            other_rule = rule("Size", "media.size", "greater_than", 1, [hd.id])
+            db.add_all([version, tag_rule, other_rule])
+            db.add_all(
+                MovieArrRef(
+                    movie_id=movie.id, service_config_id=config.id, arr_movie_id=7
+                )
+                for config in (hd, uhd)
+            )
+            await db.flush()
+            candidate = ReclaimCandidate(
+                media_type=MediaType.MOVIE,
+                movie_id=movie.id,
+                movie_version_id=version.id,
+                matched_rule_ids=[tag_rule.id],
+                matched_criteria={},
+                reason="Previously unstarred",
+            )
+            db.add(candidate)
+            await db.commit()
+
+        clients = {
+            config.id: SimpleNamespace(
+                get_all_movies=AsyncMock(return_value=[SimpleNamespace(id=7, tags=[])]),
+                get_tags=AsyncMock(
+                    return_value=[SimpleNamespace(id=2, label="starred")]
+                ),
+            )
+            for config in (hd, uhd)
+        }
+        monkeypatch.setattr(cleanup.service_manager, "radarr_clients", lambda: clients)
+
+        async def revalidate():
+            return await _revalidate_auto_delete_candidate_ids([candidate.id])
+
+        assert (await revalidate()).candidate_ids == [candidate.id]
+        if scoped:
+            clients[hd.id].get_tags.assert_not_awaited()
+        clients[hd.id].get_all_movies.return_value[0].tags = [2]
+        assert (await revalidate()).candidate_ids == ([candidate.id] if scoped else [])
+
+        clients[uhd.id].get_all_movies.return_value[0].tags = [2]
+        assert (await revalidate()).candidate_ids == []
+
+        # A second matching rule must not let a stale tag rule route the deletion.
+        async with session_maker() as db:
+            saved = await db.get(ReclaimCandidate, candidate.id)
+            assert saved is not None
+            saved.matched_rule_ids = [tag_rule.id, other_rule.id]
+            await db.commit()
+        assert (await revalidate()).candidate_ids == []
+
+        clients[uhd.id].get_tags.side_effect = ConnectionError("UHD unreachable")
+        assert (await revalidate()).unavailable_ids == {candidate.id}
+        clients[uhd.id].get_tags.side_effect = None
+        clients[uhd.id].get_all_movies.return_value[0].tags = [99]
+        assert (await revalidate()).unavailable_ids == {candidate.id}
+        clients[uhd.id].get_all_movies.return_value = []
+        assert (await revalidate()).unavailable_ids == {candidate.id}
+        clients[uhd.id].get_all_movies.return_value = [SimpleNamespace(id=7, tags=[])]
+        clients.pop(hd.id)
+        result = await revalidate()
+        assert result.candidate_ids == ([candidate.id] if scoped else [])
+        assert result.unavailable_ids == (set() if scoped else {candidate.id})
         await engine.dispose()
 
     asyncio.run(run())

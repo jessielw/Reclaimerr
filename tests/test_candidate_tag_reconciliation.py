@@ -100,6 +100,7 @@ async def _seed(session_maker) -> SimpleNamespace:
                     service_config_id=config.id,
                     arr_movie_id=52,
                     tmdb_id=dropped_movie.tmdb_id,
+                    arr_tags=["deleted"],
                 ),
                 ReclaimCandidate(
                     media_type=MediaType.MOVIE,
@@ -229,6 +230,11 @@ def test_scan_removes_managed_tag_from_dropped_candidate(
                 ids.candidate_movie_id
             ]
             assert (await db.get(Movie, ids.dropped_movie_id)).arr_tags == expected_tags
+            ref = await db.scalar(
+                select(MovieArrRef).where(MovieArrRef.movie_id == ids.dropped_movie_id)
+            )
+            assert ref is not None
+            assert ref.arr_tags == expected_tags
         await engine.dispose()
 
     asyncio.run(run())
@@ -360,6 +366,12 @@ def test_targeted_untag_leaves_tags_the_user_owns(monkeypatch) -> None:
             )
 
         assert client.removed == [([52], 5)]
+        async with session_maker() as db:
+            ref = await db.scalar(
+                select(MovieArrRef).where(MovieArrRef.movie_id == ids.dropped_movie_id)
+            )
+            assert ref is not None
+            assert ref.arr_tags == ["keep-forever"]
         await engine.dispose()
 
     asyncio.run(run())

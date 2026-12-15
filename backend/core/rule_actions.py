@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
 from backend.core.seerr_identity import (
@@ -83,6 +83,30 @@ def normalize_arr_service_config_ids(
     action[plural_key] = config_ids
     action[singular_key] = config_ids[0] if len(config_ids) == 1 else None
     return config_ids
+
+
+def candidate_arr_config_ids(
+    rule_actions: Iterable[Mapping[str, Any] | None],
+    matched_criteria: Mapping[str, Any] | None,
+    service: ArrServiceName,
+) -> set[int] | None:
+    """Combine explicit targets, with None indicating automatic instance routing."""
+    selected: set[int] = set()
+    for action in rule_actions:
+        config_ids = get_arr_service_config_ids(action, service)
+        if not config_ids:
+            return None
+        selected.update(config_ids)
+    if selected:
+        return selected
+
+    criteria = matched_criteria or {}
+    manual = criteria.get(MANUAL_ARR_CONFIG_IDS)
+    if isinstance(manual, list):
+        ids = {i for i in manual if isinstance(i, int)}
+        if ids:
+            return ids - set(criteria.get(MANUAL_ARR_REMOVED_IDS, []))
+    return None
 
 
 def strip_seerr_config_from_definition(

@@ -6,8 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from backend.api.routes.media import get_movies
 from backend.database import Base
-from backend.database.models import Movie, User
-from backend.enums import UserRole
+from backend.database.models import Movie, MovieArrRef, ServiceConfig, User
+from backend.enums import Service, UserRole
 from backend.models.media import MovieWithStatus
 
 
@@ -39,6 +39,7 @@ def test_get_movies_includes_collection_fields() -> None:
                 tmdb_collection_id=99,
                 tmdb_collection_name="Collection Name",
                 tmdb_collection_checked=True,
+                arr_tags=["stale"],
             )
             movie_unknown = Movie(
                 title="Unknown Collection State",
@@ -48,6 +49,29 @@ def test_get_movies_includes_collection_fields() -> None:
                 tmdb_collection_checked=False,
             )
             db.add_all([movie_in_collection, movie_unknown])
+            configs = [
+                ServiceConfig(
+                    service_type=Service.RADARR,
+                    base_url=f"http://{quality}",
+                    name=quality,
+                    api_key="key",
+                    enabled=True,
+                )
+                for quality in ("hd", "uhd")
+            ]
+            db.add_all(configs)
+            await db.flush()
+            db.add_all(
+                MovieArrRef(
+                    movie_id=movie_in_collection.id,
+                    service_config_id=config.id,
+                    arr_movie_id=9,
+                    arr_tags=tags,
+                )
+                for config, tags in zip(
+                    configs, [["starred"], ["hdr", "starred"]], strict=True
+                )
+            )
             await db.commit()
 
             response = await get_movies(
@@ -68,6 +92,7 @@ def test_get_movies_includes_collection_fields() -> None:
             assert in_collection.tmdb_collection_id == 99
             assert in_collection.tmdb_collection_name == "Collection Name"
             assert in_collection.tmdb_in_collection is True
+            assert in_collection.arr_tags == ["hdr", "starred"]
 
             unknown = by_title["Unknown Collection State"]
             assert isinstance(unknown, MovieWithStatus)

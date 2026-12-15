@@ -2364,6 +2364,13 @@ async def sync_movies(
                             if arr_movie.path
                             else None
                         )
+                        arr_tags = sorted(
+                            {
+                                id_to_label[tag_id]
+                                for tag_id in arr_movie.tags
+                                if id_to_label.get(tag_id)
+                            }
+                        )
                         session.add(
                             MovieArrRef(
                                 movie_id=movie_id,
@@ -2372,6 +2379,7 @@ async def sync_movies(
                                 arr_title_slug=arr_movie.title_slug,
                                 arr_movie_path=arr_path,
                                 tmdb_id=arr_movie.tmdb_id,
+                                arr_tags=arr_tags,
                             )
                         )
                         if arr_movie.has_file and arr_movie.file_added_at is not None:
@@ -2382,10 +2390,7 @@ async def sync_movies(
                                     arr_movie.file_added_at,
                                 )
                             )
-                        for tag_id in arr_movie.tags:
-                            label = id_to_label.get(tag_id)
-                            if label:
-                                movie_tags.setdefault(movie_id, set()).add(label)
+                        movie_tags.setdefault(movie_id, set()).update(arr_tags)
 
                 # write resolved tags back to Movie rows
                 for movie_id in movie_id_by_tmdb.values():
@@ -3005,6 +3010,13 @@ async def sync_series(
                             if arr_series.path
                             else None
                         )
+                        arr_tags = sorted(
+                            {
+                                id_to_label[tag_id]
+                                for tag_id in arr_series.tags
+                                if id_to_label.get(tag_id)
+                            }
+                        )
                         arr_refs.append(
                             SeriesArrRef(
                                 series_id=series_id,
@@ -3013,12 +3025,10 @@ async def sync_series(
                                 arr_title_slug=arr_series.title_slug,
                                 arr_series_path=arr_path,
                                 tmdb_id=arr_series.tmdb_id or None,
+                                arr_tags=arr_tags,
                             )
                         )
-                        for tag_id in arr_series.tags:
-                            label = id_to_label.get(tag_id)
-                            if label:
-                                series_tags.setdefault(series_id, set()).add(label)
+                        series_tags.setdefault(series_id, set()).update(arr_tags)
 
                 # All Sonarr and media-server HTTP is finished. Replace refs and
                 # numbered data together without holding the writer while

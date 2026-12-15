@@ -48,6 +48,9 @@ def _item_url(base_url: str, route: str, identifier: str | None) -> str | None:
 class MediaOriginLookup:
     movie_arr_refs: dict[int, list[ArrRefResponse]] = field(default_factory=dict)
     series_arr_refs: dict[int, list[ArrRefResponse]] = field(default_factory=dict)
+    arr_tags_by_media: dict[tuple[MediaType, int], list[tuple[int, list[str]]]] = field(
+        default_factory=dict
+    )
     # config_id -> (display name, link base url). Every enabled Seerr, because a
     # title is reachable in each of them regardless of who requested it.
     seerr_configs: dict[int, tuple[str, str]] = field(default_factory=dict)
@@ -60,6 +63,20 @@ class MediaOriginLookup:
             else self.series_arr_refs
         )
         return refs.get(media_id, [])
+
+    def arr_tags(
+        self, media_type: MediaType, media_id: int, config_ids: set[int] | None = None
+    ) -> list[str]:
+        return sorted(
+            {
+                tag
+                for config_id, tags in self.arr_tags_by_media.get(
+                    (media_type, media_id), []
+                )
+                if config_ids is None or config_id in config_ids
+                for tag in tags
+            }
+        )
 
     def seerr_links(
         self, media_type: MediaType, tmdb_id: int | None
@@ -190,6 +207,10 @@ async def load_media_origin_lookup(
             config = config_by_id.get(ref.service_config_id)
             if config is None or config.service_type is not Service.RADARR:
                 continue
+            if ref.arr_tags:
+                lookup.arr_tags_by_media.setdefault(
+                    (MediaType.MOVIE, ref.movie_id), []
+                ).append((ref.service_config_id, ref.arr_tags))
             lookup.movie_arr_refs.setdefault(ref.movie_id, []).append(
                 ArrRefResponse(
                     service_type="radarr",
@@ -218,6 +239,10 @@ async def load_media_origin_lookup(
             config = config_by_id.get(ref.service_config_id)
             if config is None or config.service_type is not Service.SONARR:
                 continue
+            if ref.arr_tags:
+                lookup.arr_tags_by_media.setdefault(
+                    (MediaType.SERIES, ref.series_id), []
+                ).append((ref.service_config_id, ref.arr_tags))
             lookup.series_arr_refs.setdefault(ref.series_id, []).append(
                 ArrRefResponse(
                     service_type="sonarr",

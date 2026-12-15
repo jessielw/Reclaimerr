@@ -58,6 +58,7 @@ from backend.core.rule_actions import (
     MANUAL_ARR_FINISHED_IDS,
     MANUAL_ARR_REMOVED_IDS,
     SEASON_FINALIZATION_ACTIONS,
+    candidate_arr_config_ids,
     get_arr_service_config_ids,
 )
 from backend.core.rule_engine import (
@@ -785,13 +786,7 @@ async def _revalidate_auto_delete_candidate_ids(
     *,
     pressure_rules: set[int] | None = None,
 ) -> _AutoDeleteRevalidationResult:
-    """Re-check watch-sensitive automatic rules against eligible targets.
-
-    A candidate sits for its auto-delete delay before anything is removed. If
-    somebody watches the media during that window the rule that created it no
-    longer holds, so any rule whose verdict depends on watch state is evaluated
-    again against current data before the deletion is authorized.
-    """
+    """Re-check watch and tag conditions that can change during the review period."""
 
     if not candidate_ids:
         return _AutoDeleteRevalidationResult(candidate_ids=[])
@@ -826,7 +821,6 @@ async def _revalidate_auto_delete_candidate_ids(
                     await db.execute(
                         select(ReclaimRule).where(
                             ReclaimRule.id.in_(rule_ids),
-                            ReclaimRule.enabled.is_(True),
                         )
                     )
                 )
@@ -839,7 +833,9 @@ async def _revalidate_auto_delete_candidate_ids(
         rules_by_id = {rule.id: rule for rule in rules}
         if pressure_rules is not None:
             rules_by_id = {
-                rule.id: rule for rule in rules if supported_pressure_rule(rule)
+                rule.id: rule
+                for rule in rules
+                if rule.enabled and supported_pressure_rule(rule)
             }
         revisions = (
             {rule.id: pressure_rule_revision(rule) for rule in rules_by_id.values()}
@@ -848,6 +844,12 @@ async def _revalidate_auto_delete_candidate_ids(
         )
 
         applicable_by_candidate: dict[int, set[int]] = {}
+        tag_rules_by_candidate: dict[int, set[int]] = {}
+        tag_rule_ids = {
+            rule_id
+            for rule_id, rule in rules_by_id.items()
+            if _rule_uses_arr_tags(rule)
+        }
         affected: list[ReclaimCandidate] = []
         passthrough_ids: set[int] = set()
         for candidate in candidates:
@@ -856,16 +858,26 @@ async def _revalidate_auto_delete_candidate_ids(
                 for rule_id in (candidate.matched_rule_ids or [])
                 if (
                     (rule := rules_by_id.get(rule_id)) is not None
+                    and rule.enabled
                     and isinstance(rule.action, dict)
                     and rule.action.get("auto_delete_enabled") is True
                 )
             }
             applicable_by_candidate[candidate.id] = applicable
+            tag_rules_by_candidate[candidate.id] = (
+                tag_rule_ids.intersection(candidate.matched_rule_ids or [])
+                if pressure_rules is None
+                else set()
+            )
             if pressure_rules is not None and not applicable:
                 continue
-            if pressure_rules is not None or any(
-                _rule_uses_watch_sensitive_fields(rules_by_id[rule_id])
-                for rule_id in applicable
+            if (
+                pressure_rules is not None
+                or tag_rules_by_candidate[candidate.id]
+                or any(
+                    _rule_uses_watch_sensitive_fields(rules_by_id[rule_id])
+                    for rule_id in applicable
+                )
             ):
                 affected.append(candidate)
             else:
@@ -889,7 +901,11 @@ async def _revalidate_auto_delete_candidate_ids(
         affected_rule_ids = {
             rule_id
             for candidate in affected
-            for rule_id in applicable_by_candidate[candidate.id]
+            for rule_id in (
+                applicable_by_candidate[candidate.id]
+                | tag_rules_by_candidate[candidate.id]
+            )
+            if rules_by_id[rule_id].enabled
         }
         target_ids_by_scope: dict[str, set[int]] = defaultdict(set)
         for candidate in affected:
@@ -909,7 +925,7 @@ async def _revalidate_auto_delete_candidate_ids(
             )
         except Exception as exc:
             LOG.error(
-                "Auto-delete playback revalidation failed; affected candidates "
+                "Auto-delete rule revalidation failed; affected candidates "
                 f"will be skipped: {exc}",
                 exc_info=True,
             )
@@ -991,8 +1007,13 @@ async def _revalidate_auto_delete_candidate_ids(
                 if target_key is not None
                 else set()
             )
-            authorized = matched_rule_ids & applicable_by_candidate[candidate.id]
-            if authorized:
+            applicable = applicable_by_candidate[candidate.id]
+            tag_rules = tag_rules_by_candidate[candidate.id]
+            authorized = matched_rule_ids & applicable
+            # Ordinary dispatch still uses the candidate's recorded rules for
+            # action and instance routing. Wait for the scan to remove stale
+            # tag rules even when another rule could authorize deletion.
+            if authorized and tag_rules <= matched_rule_ids:
                 retained_ids.add(candidate.id)
                 if pressure_rules is not None:
                     authorizing_rules[candidate.id] = {
@@ -1009,7 +1030,8 @@ async def _revalidate_auto_delete_candidate_ids(
             else:
                 revalidated_out += 1
                 unavailable_rules = (
-                    preview.metadata.unavailable_rule_ids_by_target.get(
+                    (applicable | tag_rules)
+                    & preview.metadata.unavailable_rule_ids_by_target.get(
                         target_key, set()
                     )
                     if target_key
@@ -1484,6 +1506,7 @@ async def collect_rule_preview_matches_with_metadata(
     await _refresh_arr_tags_for_rules(
         list(rules),
         sonarr_series_snapshot=sonarr_series_snapshot,
+        require_fresh=require_fresh,
     )
     await _refresh_arr_monitoring_for_rules(
         list(rules),
@@ -1776,6 +1799,10 @@ async def scan_cleanup_candidates() -> None:
 NON_EXACT_ARR_TAG_OPERATORS = REGEX_OPERATORS | TAG_SUBSTRING_OPERATORS
 
 
+def _rule_uses_arr_tags(rule: ReclaimRule) -> bool:
+    return bool(collect_rule_conditions(rule.definition, field="arr.tags"))
+
+
 def _collect_arr_tag_labels(rules: list[ReclaimRule]) -> set[str]:
     """Return the distinct lowercase tag labels named by exact-match arr.tags conditions.
 
@@ -1811,7 +1838,7 @@ def _has_non_exact_arr_tag_condition(rules: list[ReclaimRule]) -> bool:
 def _all_catalog_labels(tags: Sequence[Any]) -> set[str]:
     """Return every non-blank lowercase label in an arr tag catalog.
 
-    Normalisation matches _collect_arr_item_ids_by_label so that the labels used for
+    Normalisation matches _collect_arr_tags_by_media so that the labels used for
     lookup and the labels stripped from existing rows are the same strings.
     """
     labels: set[str] = set()
@@ -1833,16 +1860,15 @@ def _coerce_int(value: Any) -> int | None:
         return None
 
 
-def _collect_arr_item_ids_by_label(
+def _collect_arr_tags_by_media(
     *,
     items: Sequence[Any],
     tags: Sequence[Any],
-    wanted_labels: set[str],
-) -> dict[str, set[int]]:
-    """Build label -> arr item IDs from item payload tags + tag catalog labels."""
-    if not wanted_labels:
-        return {}
-
+    arr_to_db: Mapping[int, int],
+    wanted_labels: set[str] | None,
+    require_fresh: bool,
+) -> dict[int, set[str] | None]:
+    """Resolve tag labels for each indexed item returned by one ARR instance."""
     tag_id_to_label: dict[int, str] = {}
     for tag in tags:
         tag_id = _coerce_int(getattr(tag, "id", None))
@@ -1854,27 +1880,47 @@ def _collect_arr_item_ids_by_label(
             continue
         tag_id_to_label[tag_id] = label
 
-    label_to_arr_ids: dict[str, set[int]] = {}
+    tags_by_media: dict[int, set[str] | None] = {}
     for item in items:
         arr_item_id = _coerce_int(getattr(item, "id", None))
-        if arr_item_id is None:
+        media_id = arr_to_db.get(arr_item_id) if arr_item_id is not None else None
+        if media_id is None:
+            continue
+        labels = tags_by_media.setdefault(media_id, set())
+        if labels is None:
             continue
         tag_ids = getattr(item, "tags", None) or []
         for raw_tag_id in tag_ids:
             tag_id = _coerce_int(raw_tag_id)
-            if tag_id is None:
-                continue
-            resolved_label = tag_id_to_label.get(tag_id)
-            if resolved_label and resolved_label in wanted_labels:
-                label_to_arr_ids.setdefault(resolved_label, set()).add(arr_item_id)
+            resolved_label = tag_id_to_label.get(tag_id) if tag_id is not None else None
+            if resolved_label is None:
+                if require_fresh:
+                    tags_by_media[media_id] = None
+                    break
+            elif wanted_labels is None or resolved_label in wanted_labels:
+                labels.add(resolved_label)
 
-    return label_to_arr_ids
+    if require_fresh:
+        for media_id in arr_to_db.values():
+            tags_by_media.setdefault(media_id, None)
+    return tags_by_media
+
+
+async def _enabled_arr_config_ids(db: AsyncSession, service: Service) -> set[int]:
+    return set(
+        await db.scalars(
+            select(ServiceConfig.id).where(
+                ServiceConfig.service_type == service, ServiceConfig.enabled.is_(True)
+            )
+        )
+    )
 
 
 async def _refresh_arr_tags_for_rules(
     rules: list[ReclaimRule],
     *,
     sonarr_series_snapshot: _SonarrSeriesSnapshot | None = None,
+    require_fresh: bool = False,
 ) -> None:
     """Refresh aggregate tags and prepare instance-specific tags for active rules.
 
@@ -1892,17 +1938,22 @@ async def _refresh_arr_tags_for_rules(
          re-adding only the ones confirmed present, leaving unrelated labels alone.
     Aggregate tags are preserved for items linked to a failed config. A scoped rule
     sees unknown tags if any of its selected configs could not be refreshed.
+    Fresh evaluation uses the current instance snapshots for scoped and unscoped
+    rules, and leaves aggregate tags in the database untouched.
     """
-    scoped_tags = ArrTagRuleDataResolver()
+    scoped_tags = ArrTagRuleDataResolver(require_fresh=require_fresh)
     scoped_tags.activate()
 
+    tag_rules = [rule for rule in rules if _rule_uses_arr_tags(rule)]
     movie_rules = [
-        r for r in rules if normalize_rule_target(r) in {TARGET_MOVIE_VERSION}
+        rule
+        for rule in tag_rules
+        if normalize_rule_target(rule) == TARGET_MOVIE_VERSION
     ]
     series_rules = [
-        r
-        for r in rules
-        if normalize_rule_target(r) in {TARGET_SERIES, TARGET_SEASON, TARGET_EPISODE}
+        rule
+        for rule in tag_rules
+        if normalize_rule_target(rule) != TARGET_MOVIE_VERSION
     ]
 
     movie_tag_labels = _collect_arr_tag_labels(movie_rules)
@@ -1912,30 +1963,23 @@ async def _refresh_arr_tags_for_rules(
     scoped_radarr_ids = {
         config_id
         for rule in movie_rules
-        if collect_rule_conditions(rule.definition, field="arr.tags")
         for config_id in get_arr_service_config_ids(rule.action, "radarr")
     }
     scoped_sonarr_ids = {
         config_id
         for rule in series_rules
-        if collect_rule_conditions(rule.definition, field="arr.tags")
         for config_id in get_arr_service_config_ids(rule.action, "sonarr")
     }
 
-    # A pattern condition cannot name the labels it will match, so the whole
-    # catalog is refreshed for that media type instead of a filtered subset.
-    movie_tags_wanted = (
-        bool(movie_tag_labels or scoped_radarr_ids) or movie_needs_full_refresh
+    fresh_unscoped_radarr = require_fresh and any(
+        not get_arr_service_config_ids(rule.action, "radarr") for rule in movie_rules
     )
-    series_tags_wanted = (
-        bool(series_tag_labels or scoped_sonarr_ids) or series_needs_full_refresh
+    fresh_unscoped_sonarr = require_fresh and any(
+        not get_arr_service_config_ids(rule.action, "sonarr") for rule in series_rules
     )
-
-    if not movie_tags_wanted and not series_tags_wanted:
-        return
 
     #### radarr: refresh movie arr_tags for rule relevant labels ####
-    if movie_tags_wanted:
+    if movie_rules:
         radarr_clients = service_manager.radarr_clients()
         if not radarr_clients and service_manager.radarr:
             radarr_clients = {0: service_manager.radarr}
@@ -1951,6 +1995,12 @@ async def _refresh_arr_tags_for_rules(
             radarr_failed_config_ids: set[int] = set()
 
             async with async_db() as db:
+                if fresh_unscoped_radarr:
+                    scoped_tags.unscoped_config_ids["radarr"] = (
+                        await _enabled_arr_config_ids(db, Service.RADARR)
+                        | radarr_clients.keys()
+                    )
+                    scoped_radarr_ids.update(radarr_clients)
                 rows = (
                     await db.execute(
                         select(
@@ -1968,6 +2018,9 @@ async def _refresh_arr_tags_for_rules(
                 )
 
             for config_id, client in radarr_clients.items():
+                keep_scoped = config_id in scoped_radarr_ids
+                if require_fresh and not keep_scoped:
+                    continue
                 try:
                     all_movies = await client.get_all_movies()
                     tag_list = await client.get_tags()
@@ -1985,31 +2038,22 @@ async def _refresh_arr_tags_for_rules(
                     else movie_tag_labels
                 )
                 movie_refreshed_labels |= effective_labels
-                scoped_labels = None
-                if config_id in scoped_radarr_ids:
-                    scoped_labels = scoped_tags.tags_by_config[
-                        ("radarr", config_id)
-                    ] = {}
-                label_to_arr_ids = _collect_arr_item_ids_by_label(
+                tags_by_media = _collect_arr_tags_by_media(
                     items=all_movies,
                     tags=tag_list,
-                    wanted_labels=(
-                        _all_catalog_labels(tag_list)
-                        if scoped_labels is not None
-                        else effective_labels
-                    ),
+                    arr_to_db=arr_to_db_by_config.get(config_id, {}),
+                    wanted_labels=None if keep_scoped else effective_labels,
+                    require_fresh=require_fresh,
                 )
-                arr_to_db = arr_to_db_by_config.get(config_id, {})
-                for label, arr_ids in label_to_arr_ids.items():
-                    for arr_id in arr_ids:
-                        db_id = arr_to_db.get(arr_id)
-                        if db_id is not None:
-                            if scoped_labels is not None:
-                                scoped_labels.setdefault(db_id, set()).add(label)
-                            if label in effective_labels:
-                                movie_label_additions.setdefault(db_id, set()).add(
-                                    label
-                                )
+                if keep_scoped:
+                    scoped_tags.tags_by_config[("radarr", config_id)] = tags_by_media
+                if require_fresh:
+                    continue
+                for media_id, labels in tags_by_media.items():
+                    if labels:
+                        movie_label_additions.setdefault(media_id, set()).update(
+                            labels & effective_labels
+                        )
 
             # apply only to refs we successfully refreshed, and never touch rows tied to a failed config.
             successful_db_movie_ids = {
@@ -2025,7 +2069,7 @@ async def _refresh_arr_tags_for_rules(
                 for db_id in mapping.values()
             }
             refreshable_db_movie_ids = successful_db_movie_ids - failed_db_movie_ids
-            if refreshable_db_movie_ids:
+            if refreshable_db_movie_ids and not require_fresh:
                 async with async_db() as db:
                     result = await db.execute(
                         select(Movie).where(Movie.id.in_(refreshable_db_movie_ids))
@@ -2044,7 +2088,7 @@ async def _refresh_arr_tags_for_rules(
                         current |= confirmed  # re-add current ones
                         movie.arr_tags = sorted(current)
                     await db.commit()
-            elif radarr_failed_config_ids:
+            elif radarr_failed_config_ids and not refreshable_db_movie_ids:
                 LOG.warning(
                     "Radarr tag refresh failed for all relevant refs; "
                     "keeping existing movie arr_tags rows unchanged"
@@ -2059,7 +2103,7 @@ async def _refresh_arr_tags_for_rules(
             )
 
     #### sonarr: refresh series arr_tags for rule relevant labels ####
-    if series_tags_wanted:
+    if series_rules:
         sonarr_series_snapshot = sonarr_series_snapshot or _SonarrSeriesSnapshot()
         sonarr_clients = sonarr_series_snapshot.clients
 
@@ -2073,6 +2117,12 @@ async def _refresh_arr_tags_for_rules(
             sonarr_failed_config_ids: set[int] = set()
 
             async with async_db() as db:
+                if fresh_unscoped_sonarr:
+                    scoped_tags.unscoped_config_ids["sonarr"] = (
+                        await _enabled_arr_config_ids(db, Service.SONARR)
+                        | sonarr_clients.keys()
+                    )
+                    scoped_sonarr_ids.update(sonarr_clients)
                 rows = (
                     await db.execute(
                         select(
@@ -2089,6 +2139,9 @@ async def _refresh_arr_tags_for_rules(
                 )
 
             for config_id, sonarr_client in sonarr_clients.items():
+                keep_scoped = config_id in scoped_sonarr_ids
+                if require_fresh and not keep_scoped:
+                    continue
                 try:
                     all_series = await sonarr_series_snapshot.get_all_series(
                         sonarr_client
@@ -2108,31 +2161,22 @@ async def _refresh_arr_tags_for_rules(
                     else series_tag_labels
                 )
                 series_refreshed_labels |= effective_labels
-                scoped_labels = None
-                if config_id in scoped_sonarr_ids:
-                    scoped_labels = scoped_tags.tags_by_config[
-                        ("sonarr", config_id)
-                    ] = {}
-                label_to_arr_ids = _collect_arr_item_ids_by_label(
+                tags_by_media = _collect_arr_tags_by_media(
                     items=all_series,
                     tags=tag_list,
-                    wanted_labels=(
-                        _all_catalog_labels(tag_list)
-                        if scoped_labels is not None
-                        else effective_labels
-                    ),
+                    arr_to_db=sonarr_arr_to_db_by_config.get(config_id, {}),
+                    wanted_labels=None if keep_scoped else effective_labels,
+                    require_fresh=require_fresh,
                 )
-                arr_to_db = sonarr_arr_to_db_by_config.get(config_id, {})
-                for label, arr_ids in label_to_arr_ids.items():
-                    for arr_id in arr_ids:
-                        db_id = arr_to_db.get(arr_id)
-                        if db_id is not None:
-                            if scoped_labels is not None:
-                                scoped_labels.setdefault(db_id, set()).add(label)
-                            if label in effective_labels:
-                                series_label_additions.setdefault(db_id, set()).add(
-                                    label
-                                )
+                if keep_scoped:
+                    scoped_tags.tags_by_config[("sonarr", config_id)] = tags_by_media
+                if require_fresh:
+                    continue
+                for media_id, labels in tags_by_media.items():
+                    if labels:
+                        series_label_additions.setdefault(media_id, set()).update(
+                            labels & effective_labels
+                        )
 
             successful_db_series_ids = {
                 db_id
@@ -2147,7 +2191,7 @@ async def _refresh_arr_tags_for_rules(
                 for db_id in mapping.values()
             }
             refreshable_db_series_ids = successful_db_series_ids - failed_db_series_ids
-            if refreshable_db_series_ids:
+            if refreshable_db_series_ids and not require_fresh:
                 async with async_db() as db:
                     result = await db.execute(
                         select(Series).where(Series.id.in_(refreshable_db_series_ids))
@@ -2166,7 +2210,7 @@ async def _refresh_arr_tags_for_rules(
                         current |= confirmed
                         series.arr_tags = sorted(current)
                     await db.commit()
-            elif sonarr_failed_config_ids:
+            elif sonarr_failed_config_ids and not refreshable_db_series_ids:
                 LOG.warning(
                     "Sonarr tag refresh failed for all relevant refs; "
                     "keeping existing series arr_tags rows unchanged"
@@ -8380,10 +8424,8 @@ async def drop_managed_arr_tags_for_media(
         if not clients and service_manager.radarr:
             clients = {0: service_manager.radarr}
         ref_rows = (
-            await db.execute(
-                select(MovieArrRef.service_config_id, MovieArrRef.arr_movie_id).where(
-                    MovieArrRef.movie_id == movie_id
-                )
+            await db.scalars(
+                select(MovieArrRef).where(MovieArrRef.movie_id == movie_id)
             )
         ).all()
         matched_rule_id_rows = (
@@ -8402,10 +8444,8 @@ async def drop_managed_arr_tags_for_media(
         if not clients and service_manager.sonarr:
             clients = {0: service_manager.sonarr}
         ref_rows = (
-            await db.execute(
-                select(
-                    SeriesArrRef.service_config_id, SeriesArrRef.arr_series_id
-                ).where(SeriesArrRef.series_id == series_id)
+            await db.scalars(
+                select(SeriesArrRef).where(SeriesArrRef.series_id == series_id)
             )
         ).all()
         matched_rule_id_rows = (
@@ -8441,7 +8481,12 @@ async def drop_managed_arr_tags_for_media(
             for config_id in _rule_arr_config_ids(rule, service):
                 expected_by_config.setdefault(config_id, set()).add(tag)
 
-    for config_id, arr_item_id in ref_rows:
+    tags_changed = False
+    for ref in ref_rows:
+        config_id = ref.service_config_id
+        arr_item_id = (
+            ref.arr_movie_id if isinstance(ref, MovieArrRef) else ref.arr_series_id
+        )
         client = clients.get(config_id)
         if client is None or arr_item_id is None:
             continue
@@ -8454,10 +8499,11 @@ async def drop_managed_arr_tags_for_media(
             else:
                 item = await cast(SonarrClient, client).get_series(arr_item_id)
             item_tag_ids = set(getattr(item, "tags", None) or [])
-            if not item_tag_ids:
-                continue
-
-            labels_by_id = {tag.id: tag.label for tag in await client.get_tags()}
+            labels_by_id = (
+                {tag.id: tag.label for tag in await client.get_tags()}
+                if item_tag_ids
+                else {}
+            )
             stale = [
                 (tag_id, label)
                 for tag_id in item_tag_ids
@@ -8474,15 +8520,28 @@ async def drop_managed_arr_tags_for_media(
                     await cast(SonarrClient, client).remove_tag_from_series(
                         [arr_item_id], tag_id
                     )
+                item_tag_ids.discard(tag_id)
                 LOG.info(
                     f"Removed tag '{label}' from {service} item {arr_item_id} "
                     "that is no longer a cleanup candidate"
                 )
+            tags = sorted(
+                {
+                    labels_by_id[tag_id]
+                    for tag_id in item_tag_ids
+                    if tag_id in labels_by_id
+                }
+            )
+            if ref.arr_tags != tags:
+                ref.arr_tags = tags
+                tags_changed = True
         except Exception as e:
             LOG.warning(
                 f"Could not drop managed tags for {service} item {arr_item_id} "
                 f"on config {config_id}: {e}"
             )
+    if tags_changed:
+        await db.commit()
 
 
 def _rule_action(rule: ReclaimRule) -> dict[str, Any]:
@@ -8508,29 +8567,16 @@ def _candidate_arr_config_ids(
     matching active instance. When all matched rules explicitly select targets,
     their selections are combined.
     """
-    matched_rules = [
-        rules[rule_id]
-        for rule_id in candidate.matched_rule_ids or []
-        if rule_id in rules and rule_id not in _ordinary_auto_delete_exclusions.get()
-    ]
-    if not matched_rules:
-        # A manual schedule can name the instances it is limited to.
-        manual = (candidate.matched_criteria or {}).get(MANUAL_ARR_CONFIG_IDS)
-        if isinstance(manual, list):
-            ids = {i for i in manual if isinstance(i, int)}
-            if not ids:
-                return None
-            # empty, not None, once every entry is gone: None means every instance
-            return ids - set(candidate.matched_criteria.get(MANUAL_ARR_REMOVED_IDS, []))
-        return None
-
-    selected: set[int] = set()
-    for rule in matched_rules:
-        rule_targets = _rule_arr_config_ids(rule, service)
-        if not rule_targets:
-            return None
-        selected.update(rule_targets)
-    return selected
+    excluded = _ordinary_auto_delete_exclusions.get()
+    return candidate_arr_config_ids(
+        (
+            rules[rule_id].action
+            for rule_id in candidate.matched_rule_ids or []
+            if rule_id in rules and rule_id not in excluded
+        ),
+        candidate.matched_criteria,
+        service,
+    )
 
 
 def _coerce_arr_delete_fallback(value: str | None) -> ArrDeleteFallback:
@@ -8728,7 +8774,7 @@ async def _sync_rule_radarr_tags() -> tuple[int, int]:
 
     total_tagged = 0
     total_untagged = 0
-    reconciled_tags = []
+    reconciled_tags = {}
     for config_id, client in clients.items():
         expected = by_config.get(config_id, {})
         all_movies = await client.get_all_movies()
@@ -8737,7 +8783,7 @@ async def _sync_rule_radarr_tags() -> tuple[int, int]:
             resolved = tmdb_to_id.get(tmdb_id)
             if resolved is not None:
                 expected.setdefault(tag, set()).add(resolved)
-        tagged, untagged = await _sync_expected_arr_tags(
+        tagged, untagged, tags_by_arr_id = await _sync_expected_arr_tags(
             client=client,
             items_by_id={movie.id: movie for movie in all_movies},
             expected_by_tag=expected,
@@ -8747,10 +8793,8 @@ async def _sync_rule_radarr_tags() -> tuple[int, int]:
         )
         total_tagged += tagged
         total_untagged += untagged
-        reconciled_tags.append((tmdb_to_id, expected))
-    await _cache_managed_arr_tags(
-        Movie, Service.RADARR, clients.keys(), reconciled_tags
-    )
+        reconciled_tags[config_id] = (tmdb_to_id, tags_by_arr_id)
+    await _cache_reconciled_arr_tags(Movie, Service.RADARR, reconciled_tags)
     return total_tagged, total_untagged
 
 
@@ -8808,7 +8852,7 @@ async def _sync_rule_sonarr_tags() -> tuple[int, int]:
 
     total_tagged = 0
     total_untagged = 0
-    reconciled_tags = []
+    reconciled_tags = {}
     for config_id, client in clients.items():
         expected = by_config.get(config_id, {})
         all_series = await client.get_all_series()
@@ -8819,7 +8863,7 @@ async def _sync_rule_sonarr_tags() -> tuple[int, int]:
             resolved = tmdb_to_id.get(tmdb_id)
             if resolved is not None:
                 expected.setdefault(tag, set()).add(resolved)
-        tagged, untagged = await _sync_expected_arr_tags(
+        tagged, untagged, tags_by_arr_id = await _sync_expected_arr_tags(
             client=client,
             items_by_id={series.id: series for series in all_series},
             expected_by_tag=expected,
@@ -8829,35 +8873,44 @@ async def _sync_rule_sonarr_tags() -> tuple[int, int]:
         )
         total_tagged += tagged
         total_untagged += untagged
-        reconciled_tags.append((tmdb_to_id, expected))
-    await _cache_managed_arr_tags(
-        Series, Service.SONARR, clients.keys(), reconciled_tags
-    )
+        reconciled_tags[config_id] = (tmdb_to_id, tags_by_arr_id)
+    await _cache_reconciled_arr_tags(Series, Service.SONARR, reconciled_tags)
     return total_tagged, total_untagged
 
 
-async def _cache_managed_arr_tags(
+async def _cache_reconciled_arr_tags(
     model: type[Movie] | type[Series],
     service: Service,
-    synced_config_ids: Collection[int],
-    snapshots: Sequence[tuple[dict[int, int], dict[str, set[int]]]],
+    snapshots: Mapping[int, tuple[dict[int, int], dict[int, set[str]]]],
 ) -> None:
-    """Mirror the reconciled managed tags across all instances for each title."""
+    """Cache per-instance tags and mirror managed tags on the media rows."""
     tags_by_tmdb: dict[int, set[str]] = {}
-    for tmdb_to_id, expected_by_tag in snapshots:
-        tmdb_by_arr_id = {arr_id: tmdb_id for tmdb_id, arr_id in tmdb_to_id.items()}
-        for tmdb_id in tmdb_to_id:
-            tags_by_tmdb.setdefault(tmdb_id, set())
-        for tag, arr_ids in expected_by_tag.items():
-            for arr_id in arr_ids:
-                tmdb_id = tmdb_by_arr_id.get(arr_id)
-                if tmdb_id is not None:
-                    tags_by_tmdb[tmdb_id].add(tag)
+    for tmdb_to_id, tags_by_arr_id in snapshots.values():
+        for tmdb_id, arr_id in tmdb_to_id.items():
+            tags_by_tmdb.setdefault(tmdb_id, set()).update(
+                tag.lower()
+                for tag in tags_by_arr_id.get(arr_id, ())
+                if _is_managed_arr_tag(tag)
+            )
 
-    if not tags_by_tmdb:
+    if not snapshots:
         return
 
     async with async_db() as db:
+        ref_model = MovieArrRef if service is Service.RADARR else SeriesArrRef
+        refs = await db.stream_scalars(
+            select(ref_model)
+            .where(ref_model.service_config_id.in_(snapshots))
+            .execution_options(yield_per=1000)
+        )
+        async for ref in refs:
+            arr_id = (
+                ref.arr_movie_id if isinstance(ref, MovieArrRef) else ref.arr_series_id
+            )
+            tags = sorted(snapshots[ref.service_config_id][1].get(arr_id, ()))
+            if ref.arr_tags != tags:
+                ref.arr_tags = tags
+
         # A configured instance may have failed to initialize. Its tags still
         # contribute to the cached union, so refresh only from a complete set.
         missing_config = await db.scalar(
@@ -8865,11 +8918,12 @@ async def _cache_managed_arr_tags(
             .where(
                 ServiceConfig.enabled.is_(True),
                 ServiceConfig.service_type == service,
-                ServiceConfig.id.notin_(synced_config_ids),
+                ServiceConfig.id.notin_(snapshots),
             )
             .limit(1)
         )
-        if missing_config is not None:
+        if missing_config is not None or not tags_by_tmdb:
+            await db.commit()
             return
 
         items = await db.stream_scalars(
@@ -8898,10 +8952,18 @@ async def _sync_expected_arr_tags(
     add_tag: Callable[[list[int], int], Awaitable[Any]],
     remove_tag: Callable[[list[int], int], Awaitable[Any]],
     label: str,
-) -> tuple[int, int]:
-    """Sync expected tags for a set of items, adding/removing as needed. Returns
-    (tagged_count, untagged_count)."""
+) -> tuple[int, int, dict[int, set[str]]]:
+    """Reconcile managed tags and return counts and the resulting tag labels."""
     tags = await client.get_tags()
+    labels_by_id = {tag.id: tag.label for tag in tags}
+    tags_by_arr_id = {
+        item_id: {
+            labels_by_id[tag_id]
+            for tag_id in getattr(item, "tags", None) or []
+            if tag_id in labels_by_id
+        }
+        for item_id, item in items_by_id.items()
+    }
     active_labels = set(expected_by_tag)
     tag_by_label = {tag.label.lower(): tag for tag in tags}
     managed_stale_tags = [
@@ -8924,6 +8986,8 @@ async def _sync_expected_arr_tags(
         ]
         if to_add:
             await add_tag(to_add, tag.id)
+            for item_id in to_add:
+                tags_by_arr_id[item_id].add(tag.label)
             tagged_count += len(to_add)
             LOG.info(f"Tagged {len(to_add)} {label} item(s) with {tag_label}")
 
@@ -8935,6 +8999,8 @@ async def _sync_expected_arr_tags(
         ]
         if to_remove:
             await remove_tag(to_remove, stale_tag.id)
+            for item_id in to_remove:
+                tags_by_arr_id[item_id].discard(stale_tag.label)
             untagged_count += len(to_remove)
             LOG.info(
                 f"Removed stale managed tag '{stale_tag.label}' from {len(to_remove)} {label} item(s)"
@@ -8951,12 +9017,14 @@ async def _sync_expected_arr_tags(
         ]
         if to_remove:
             await remove_tag(to_remove, tag.id)
+            for item_id in to_remove:
+                tags_by_arr_id[item_id].discard(tag.label)
             untagged_count += len(to_remove)
             LOG.info(
                 f"Removed tag '{tag.label}' from {len(to_remove)} non-candidate {label} item(s)"
             )
 
-    return tagged_count, untagged_count
+    return tagged_count, untagged_count, tags_by_arr_id
 
 
 # NOT USING THIS YET BUT RE-WRITE IT WHEN WE AUTOMATE FULL DELETIONS IF NEEDED
@@ -9497,8 +9565,8 @@ async def _delete_ordinary_cleanup_candidates() -> dict[str, int]:
     if revalidation.revalidated_out:
         LOG.info(
             "Auto-delete revalidation skipped "
-            f"{revalidation.revalidated_out} candidate(s) that no longer "
-            "matched an active automatic-deletion rule"
+            f"{revalidation.revalidated_out} candidate(s) whose current "
+            "rule data could not authorize deletion"
         )
     if revalidation.playback_unavailable:
         LOG.warning(

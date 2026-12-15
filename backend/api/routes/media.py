@@ -18,6 +18,7 @@ from backend.core.auth import (
 )
 from backend.core.auto_delete import resolve_auto_delete_policy
 from backend.core.logger import LOG
+from backend.core.rule_actions import candidate_arr_config_ids
 from backend.core.rule_engine import RULE_OUTCOME_CANDIDATE, normalize_rule_outcome
 from backend.core.utils.csv_export import csv_datetime, csv_gigabytes, csv_response
 from backend.core.utils.datetime_utils import ensure_utc, to_utc_isoformat
@@ -852,7 +853,7 @@ async def get_movies(
                 for v in movie.versions
             ],
             "arr_refs": origin_lookup.arr_refs(MediaType.MOVIE, movie.id),
-            "arr_tags": movie.arr_tags or [],
+            "arr_tags": origin_lookup.arr_tags(MediaType.MOVIE, movie.id),
             "seerr_links": origin_lookup.seerr_links(MediaType.MOVIE, movie.tmdb_id),
             "seerr_requesters": origin_lookup.seerr_requesters(
                 MediaType.MOVIE, movie.tmdb_id
@@ -1119,7 +1120,7 @@ async def get_series(
                 for ref in series.service_refs
             ],
             "arr_refs": origin_lookup.arr_refs(MediaType.SERIES, series.id),
-            "arr_tags": series.arr_tags or [],
+            "arr_tags": origin_lookup.arr_tags(MediaType.SERIES, series.id),
             "seerr_links": origin_lookup.seerr_links(MediaType.SERIES, series.tmdb_id),
             "seerr_requesters": origin_lookup.seerr_requesters(
                 MediaType.SERIES, series.tmdb_id
@@ -1575,7 +1576,6 @@ async def get_candidates(
             Movie.arr_added_at.label("movie_arr_added_at"),
             Movie.last_viewed_at.label("movie_last_viewed_at"),
             Movie.view_count.label("movie_view_count"),
-            Movie.arr_tags.label("movie_arr_tags"),
             # movie version
             MovieVersion.service.label("version_service"),
             MovieVersion.library_id.label("version_library_id"),
@@ -1654,7 +1654,6 @@ async def get_candidates(
             Series.arr_added_at.label("series_arr_added_at"),
             Series.last_viewed_at.label("series_last_viewed_at"),
             Series.view_count.label("series_view_count"),
-            Series.arr_tags.label("series_arr_tags"),
             Season.added_at.label("season_added_at"),
             Season.arr_added_at.label("season_arr_added_at"),
             Season.view_count.label("season_view_count"),
@@ -2219,8 +2218,19 @@ async def get_candidates(
                 media_view_count=media_view_count,
                 playback_watchers=_candidate_watchers(c.id),
                 arr_refs=origin_lookup.arr_refs(c.media_type, media_id),
-                arr_tags=(row.movie_arr_tags if is_movie else row.series_arr_tags)
-                or [],
+                arr_tags=origin_lookup.arr_tags(
+                    c.media_type,
+                    media_id,
+                    candidate_arr_config_ids(
+                        (
+                            candidate_rule_actions_by_id[rule_id]
+                            for rule_id in c.matched_rule_ids or []
+                            if rule_id in candidate_rule_actions_by_id
+                        ),
+                        c.matched_criteria,
+                        "radarr" if is_movie else "sonarr",
+                    ),
+                ),
                 seerr_links=origin_lookup.seerr_links(c.media_type, tmdb_id),
                 seerr_requesters=origin_lookup.seerr_requesters(
                     c.media_type,

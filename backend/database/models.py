@@ -1863,6 +1863,7 @@ class MovieArrRef(Base):
     arr_title_slug: Mapped[str | None] = mapped_column(String(255), default=None)
     arr_movie_path: Mapped[str | None] = mapped_column(String(2048), default=None)
     tmdb_id: Mapped[int | None] = mapped_column(Integer, default=None, index=True)
+    arr_tags: Mapped[list[str] | None] = mapped_column(JSON, default=None)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now(), init=False
     )
@@ -1891,6 +1892,7 @@ class SeriesArrRef(Base):
     arr_title_slug: Mapped[str | None] = mapped_column(String(255), default=None)
     arr_series_path: Mapped[str | None] = mapped_column(String(2048), default=None)
     tmdb_id: Mapped[int | None] = mapped_column(Integer, default=None, index=True)
+    arr_tags: Mapped[list[str] | None] = mapped_column(JSON, default=None)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now(), init=False
     )
