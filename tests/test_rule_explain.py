@@ -31,6 +31,8 @@ from backend.database.models import (
     ReclaimRule,
     Season,
     Series,
+    SeriesArrRef,
+    ServiceConfig,
 )
 from backend.enums import MediaType, Service, UserRole
 from backend.services.playback_history import (
@@ -180,7 +182,6 @@ class ExplainIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=(True, None)),
             ),
             patch.object(cleanup, "_load_arr_disk_space", AsyncMock(return_value=[])),
-            patch.object(cleanup, "_refresh_arr_tags_for_rules", AsyncMock()),
             patch.object(cleanup, "_refresh_arr_monitoring_for_rules", AsyncMock()),
         ]
         for item in self.patches:
@@ -244,6 +245,75 @@ class ExplainIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.engine.dispose()
+
+    async def test_season_tag_conditions_use_only_selected_sonarr_instances(self):
+        hd = ServiceConfig(
+            service_type=Service.SONARR,
+            base_url="http://sonarr-hd",
+            api_key="key",
+            name="Sonarr HD",
+        )
+        uhd = ServiceConfig(
+            service_type=Service.SONARR,
+            base_url="http://sonarr-uhd",
+            api_key="key",
+            name="Sonarr UHD",
+        )
+        async with self.sessions() as db:
+            db.add_all([hd, uhd])
+            await db.flush()
+            db.add_all(
+                SeriesArrRef(
+                    series_id=self.series_id,
+                    service_config_id=config.id,
+                    arr_series_id=7,
+                )
+                for config in (hd, uhd)
+            )
+            await db.commit()
+
+        clients = {
+            config.id: SimpleNamespace(
+                get_all_series=AsyncMock(
+                    return_value=[SimpleNamespace(id=7, tags=[1])]
+                ),
+                get_tags=AsyncMock(return_value=[SimpleNamespace(id=1, label=label)]),
+            )
+            for config, label in [(hd, "starred"), (uhd, "hdr10plus")]
+        }
+        current = rule(
+            "season",
+            group("and", condition("arr.tags", "not_contains_substring", ["starred"])),
+        )
+        with (
+            patch.object(
+                cleanup.service_manager, "sonarr_clients", return_value=clients
+            ),
+            patch.object(
+                cleanup.EpisodeOrderingSnapshot,
+                "check_series",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            for config_ids, hd_unavailable, expected, actual in [
+                ([uhd.id], False, "pass", ["hdr10plus"]),
+                ([hd.id, uhd.id], False, "fail", ["hdr10plus", "starred"]),
+                ([], False, "fail", ["hdr10plus", "starred"]),
+                ([uhd.id], True, "pass", ["hdr10plus"]),
+                ([hd.id, uhd.id], True, "unknown", None),
+            ]:
+                clients[hd.id].get_tags.side_effect = (
+                    ConnectionError("Sonarr HD unavailable") if hd_unavailable else None
+                )
+                with self.subTest(config_ids=config_ids, hd_unavailable=hd_unavailable):
+                    current.action = {"sonarr_service_config_ids": config_ids}
+                    async with self.sessions() as db:
+                        result = await explain_rule_target(
+                            db, current, "season", self.season_id
+                        )
+                    self.assertEqual(result.eligible, expected == "pass")
+                    self.assertEqual(result.condition_state, expected)
+                    self.assertEqual(result.root.children[0].actual, actual)
 
     async def test_all_scopes_match_preview_and_never_persist_rule_or_candidates(self):
         for scope, target_id in [

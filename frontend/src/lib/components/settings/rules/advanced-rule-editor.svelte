@@ -1079,9 +1079,9 @@
           {/if}
         </h3>
         <p class="mt-1 text-sm text-muted-foreground">
-          Select one or more {selectedArrName} instances for managed tags and ARR
-          actions. With none selected, deletion keeps automatic path-based routing
-          across matching instances.
+          Select instances for Arr tag conditions, managed tags, and ARR
+          actions. With none selected, tag conditions use tags from all
+          instances and deletion follows automatic path-based routing.
         </p>
       </div>
 
