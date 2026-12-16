@@ -2364,6 +2364,7 @@ WATCH_SENSITIVE_RULE_FIELDS = frozenset(
         "seerr.requester_watched_after_request",
         "season.fully_watched",
         "season.watched_percent",
+        "season.days_since_watched_this_or_earlier",
         "series.fully_watched",
         "series.watched_percent",
         "playback.fully_watched_usernames",

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Cleanup rules can use **Watch history → Any copy** to count watches recorded before a file was re-added or a library was rebuilt. **Current copy** remains the default. (#591)
+
 ## [0.6.28] - 2026-12-15
 
 ### Fixed

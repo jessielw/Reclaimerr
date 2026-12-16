@@ -979,6 +979,35 @@
         </p>
       {/if}
     </div>
+    <div class="max-w-sm space-y-2">
+      <Label for="rule-watch-history" class="text-sm font-medium">
+        Watch history
+      </Label>
+      <Select.Root
+        type="single"
+        value={definition.watch_history ?? "current_copy"}
+        onValueChange={(value) => {
+          definition.watch_history =
+            value === "any_copy" ? "any_copy" : "current_copy";
+        }}
+      >
+        <Select.Trigger id="rule-watch-history" class="w-full bg-card">
+          {definition.watch_history === "any_copy"
+            ? "Any copy"
+            : "Current copy"}
+        </Select.Trigger>
+        <Select.Content>
+          <Select.Item value="current_copy" label="Current copy">
+            Current copy
+          </Select.Item>
+          <Select.Item value="any_copy" label="Any copy">Any copy</Select.Item>
+        </Select.Content>
+      </Select.Root>
+      <p class="text-xs text-muted-foreground">
+        Any copy includes watches recorded before a file was re-added or the
+        library was rebuilt.
+      </p>
+    </div>
     {#if showFavoritesIgnoreWarning && favoritesIgnore}
       <Notice type="warning" title="Ignore User Favorites is on">
         {#if favoritesIgnore.allUsers}

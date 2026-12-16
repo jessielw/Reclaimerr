@@ -29,6 +29,7 @@ from backend.core.rule_engine import (
     SonarrSeasonAirState,
     _season_watch_progress,
     evaluate_advanced_rule,
+    explain_advanced_rule,
 )
 from backend.database import Base
 from backend.database.models import (
@@ -1409,6 +1410,41 @@ class CleanupMediaRuleTests(unittest.TestCase):
 
         self.assertTrue(_evaluate_rule_for_season(series, season, rule, {}, []))
 
+    def test_watch_history_explains_readded_season_with_recorded_watches(self) -> None:
+        now = datetime.now(UTC)
+        series = Series(title="Series", tmdb_id=2, size=1024)
+        season = Season(series_id=1, season_number=1, size=1024)
+        season.added_at = now - timedelta(days=5)
+        season.last_viewed_at = now - timedelta(days=90)
+        season.view_count = 24
+        rule = _rule_with_root(
+            MediaType.SERIES,
+            TARGET_SEASON,
+            _group(
+                "or",
+                _condition("watch.never_watched", "is_true"),
+                _condition("watch.days_since_last_watched", "greater_than", 365),
+                _condition("watch.last_viewed_at", "not_exists"),
+            ),
+        )
+        current_copy = explain_advanced_rule(
+            rule, target_scope=TARGET_SEASON, series=series, season=season
+        )
+        self.assertEqual(current_copy["state"], "pass")
+        self.assertTrue(current_copy["children"][0]["actual"])
+        self.assertIsNone(current_copy["children"][1]["actual"])
+
+        rule.definition = {**(rule.definition or {}), "watch_history": "any_copy"}
+        any_copy = explain_advanced_rule(
+            rule, target_scope=TARGET_SEASON, series=series, season=season
+        )
+        self.assertEqual(any_copy["state"], "fail")
+        self.assertFalse(any_copy["children"][0]["actual"])
+        self.assertEqual(any_copy["children"][1]["actual"], 90)
+        self.assertEqual(
+            any_copy["children"][2]["actual"], season.last_viewed_at.isoformat()
+        )
+
     def test_season_path_discriminates_a_merged_hd_and_uhd_library(self) -> None:
         """One series, two Arr roots, and a rule that must hit only the UHD copy.
 
@@ -2214,6 +2250,13 @@ class CleanupMediaRuleTests(unittest.TestCase):
         self.assertTrue(
             _evaluate_rule_for_season(series, seasons[2], unwatched, {}, [])
         )
+        unwatched.definition = {
+            **(unwatched.definition or {}),
+            "watch_history": "any_copy",
+        }
+        self.assertFalse(
+            _evaluate_rule_for_season(series, seasons[2], unwatched, {}, [])
+        )
 
         episode = Episode(season_id=1, episode_number=1, size=1024)
         episode_rule = _make_single_condition_rule(
@@ -2668,6 +2711,7 @@ class CleanupMediaRuleTests(unittest.TestCase):
         # Episode 3 is genuinely stale; 1 and 2 keep their recorded watches.
         self.assertFalse(fully_watched)
         self.assertEqual(watched_percent, 66.67)
+        self.assertEqual(_season_watch_progress(season, any_copy=True), (True, 100.0))
 
     def test_season_watch_progress_falls_back_to_season_added_date(self) -> None:
         """Episodes synced before the per-episode date existed still work."""
@@ -3551,6 +3595,57 @@ class CleanupScanIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self._engine.dispose()
         if self._db_path.exists():
             self._db_path.unlink()
+
+    async def test_watch_history_mode_in_preview_and_auto_delete_recheck(self) -> None:
+        now = datetime.now(UTC).replace(tzinfo=None)
+        async with self._sessionmaker() as db:
+            series = Series(title="Rebuilt library", tmdb_id=591, size=1024)
+            rule = _rule_with_root(
+                MediaType.SERIES,
+                TARGET_SEASON,
+                _group(
+                    "or",
+                    _condition("watch.never_watched", "is_true"),
+                    _condition("watch.days_since_last_watched", "greater_than", 365),
+                ),
+            )
+            rule.action = {"outcome": "candidate", "auto_delete_enabled": True}
+            db.add_all([series, rule])
+            await db.flush()
+            season = _make_physical_season(series.id)
+            season.added_at = now - timedelta(days=5)
+            season.last_viewed_at = now - timedelta(days=90)
+            season.view_count = 24
+            db.add(season)
+            await db.flush()
+            candidate = ReclaimCandidate(
+                media_type=MediaType.SERIES,
+                series_id=series.id,
+                season_id=season.id,
+                matched_rule_ids=[rule.id],
+                matched_criteria={},
+                reason="Matched before watch history setting changed",
+            )
+            db.add(candidate)
+            await db.commit()
+            rule_id, season_id, candidate_id = rule.id, season.id, candidate.id
+
+        async with self._sessionmaker() as db:
+            rule = (
+                await db.scalars(select(ReclaimRule).where(ReclaimRule.id == rule_id))
+            ).one()
+            current_copy = await collect_rule_preview_matches(db, [rule])
+            self.assertEqual([match.season_id for match in current_copy], [season_id])
+
+            rule.definition = {**(rule.definition or {}), "watch_history": "any_copy"}
+            await db.commit()
+            self.assertEqual(await collect_rule_preview_matches(db, [rule]), [])
+
+        recheck = await cleanup_tasks._revalidate_auto_delete_candidate_ids(
+            [candidate_id]
+        )
+        self.assertEqual(recheck.candidate_ids, [])
+        self.assertEqual(recheck.revalidated_out, 1)
 
     async def test_season_inventory_warning_respects_rule_scope(self) -> None:
         rule = ReclaimRule(
