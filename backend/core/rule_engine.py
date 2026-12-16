@@ -1269,15 +1269,18 @@ class HardlinkResolver:
         "hardlink_resolver", default=None
     )
 
-    __slots__ = ("_path_mappings", "_cache")
+    __slots__ = ("_path_mappings", "_episode_paths", "_cache")
 
     def __init__(
         self,
         path_mappings: list[dict[str, Any]] | None = None,
+        *,
+        episode_paths: Mapping[int, list[tuple[str | None, str]]] | None = None,
     ) -> None:
         self._path_mappings: list[dict[str, Any]] = sorted(
             path_mappings or [], key=lambda m: -len(str(m.get("source_prefix") or ""))
         )
+        self._episode_paths = episode_paths or {}
         self._cache: dict[tuple[str, str | None], int | None] = {}
 
     def activate(self) -> None:
@@ -1307,17 +1310,37 @@ class HardlinkResolver:
 
     def resolve_max(
         self,
-        paths: Iterable[tuple[str, str | None]],
+        paths: Iterable[tuple[str | None, str | None]],
     ) -> int | None:
         """Return the maximum ``st_nlink`` across *paths*, failing closed if any is unavailable."""
         max_links: int | None = None
         for path, media_service_type in paths:
-            nlink = self.resolve(path, media_service_type=media_service_type)
+            nlink = (
+                self.resolve(path, media_service_type=media_service_type)
+                if path
+                else None
+            )
             if nlink is None:
                 return None
             if max_links is None or nlink > max_links:
                 max_links = nlink
         return max_links
+
+    def resolve_episodes(
+        self, episodes: Iterable[Episode], refs: Iterable[Any]
+    ) -> int | None:
+        """Count all known files, falling back to the primary path for legacy rows."""
+
+        def paths() -> Iterator[tuple[str | None, str | None]]:
+            for episode in episodes:
+                versions = self._episode_paths.get(episode.id, [])
+                yield from versions
+                if not versions or (
+                    episode.path and all(path != episode.path for path, _ in versions)
+                ):
+                    yield episode.path, _media_service_type_for_path(episode.path, refs)
+
+        return self.resolve_max(paths())
 
     def _stat_nlink(self, path: str, *, media_service_type: str | None) -> int | None:
         local_path = resolve_path(
@@ -1332,7 +1355,7 @@ class HardlinkResolver:
             st = os.stat(local_path)
         except OSError:
             return None
-        if not stat.S_ISREG(st.st_mode) or st.st_ino == 0:
+        if not stat.S_ISREG(st.st_mode) or st.st_ino == 0 or st.st_nlink < 1:
             return None
         return st.st_nlink
 
@@ -2639,7 +2662,7 @@ def _rule_uses_disk_fields(definition: RuleDefinition | None) -> bool:
     )
 
 
-def _rule_uses_hardlink_fields(definition: RuleDefinition | None) -> bool:
+def rule_uses_hardlink_count(definition: RuleDefinition | None) -> bool:
     """Return True if the rule definition references media.hardlink_count."""
     return bool(collect_rule_conditions(definition, field="media.hardlink_count"))
 
@@ -2966,12 +2989,11 @@ def _build_context(
     """Build the context dictionary for evaluating a rule against a specific target scope."""
     now = datetime.now(UTC)
     _resolver = DiskStatsResolver.current() if compute_disk else None
-    _compute_hardlinks = (
-        _rule_uses_hardlink_fields(normalize_rule_definition(rule))
-        if rule is not None
-        else True
+    _hardlink_resolver = (
+        HardlinkResolver.current()
+        if rule is None or rule_uses_hardlink_count(rule.definition)
+        else None
     )
-    _hardlink_resolver = HardlinkResolver.current() if _compute_hardlinks else None
     _seerr_resolver = SeerrRequestResolver.current()
     _sonarr_resolver = SonarrRuleDataResolver.current()
     _playback_resolver = PlaybackHistoryResolver.current()
@@ -3027,7 +3049,8 @@ def _build_context(
                 )
                 if (_hardlink_resolver and version.path)
                 else None
-            ),
+            )
+            or RULE_VALUE_UNAVAILABLE,
             "media.year": movie.year,
             "media.container": version.container,
             "media_server.collections": version.media_server_collection_names or [],
@@ -3219,27 +3242,14 @@ def _build_context(
             "media.file_name": _series_file_names,
             "media.size": series.size,
             "media.hardlink_count": (
-                _hardlink_resolver.resolve_max(
-                    (ep.path, _media_service_type_for_path(ep.path, refs))
-                    for s_item in (series.seasons or [])
-                    for ep in (s_item.episodes or [])
-                    if ep.path
+                _hardlink_resolver.resolve_episodes(
+                    (ep for s_item in series.seasons for ep in s_item.episodes),
+                    refs,
                 )
-                if (
-                    _hardlink_resolver
-                    and any(
-                        ep.path
-                        for s_item in (series.seasons or [])
-                        for ep in (s_item.episodes or [])
-                    )
-                    and all(
-                        ep.path
-                        for s_item in (series.seasons or [])
-                        for ep in (s_item.episodes or [])
-                    )
-                )
+                if _hardlink_resolver
                 else None
-            ),
+            )
+            or RULE_VALUE_UNAVAILABLE,
             "media.year": series.year,
             "media_server.collections": _collections,
             **_media_server_genre_context(refs),
@@ -3454,18 +3464,11 @@ def _build_context(
             "media.file_name": [_season_file_name] if _season_file_name else [],
             "media.size": season.size,
             "media.hardlink_count": (
-                _hardlink_resolver.resolve_max(
-                    (ep.path, _media_service_type_for_path(ep.path, refs))
-                    for ep in (season.episodes or [])
-                    if ep.path
-                )
-                if (
-                    _hardlink_resolver
-                    and bool(season.episodes)
-                    and all(ep.path for ep in (season.episodes or []))
-                )
+                _hardlink_resolver.resolve_episodes(season.episodes, refs)
+                if _hardlink_resolver
                 else None
-            ),
+            )
+            or RULE_VALUE_UNAVAILABLE,
             "media.year": series.year,
             "media_server.collections": _collections,
             **_media_server_genre_context(refs),
@@ -3709,13 +3712,11 @@ def _build_context(
             "media.file_name": [_episode_file_name] if _episode_file_name else [],
             "media.size": episode.size,
             "media.hardlink_count": (
-                _hardlink_resolver.resolve(
-                    episode.path,
-                    media_service_type=_media_service_type_for_path(episode.path, refs),
-                )
-                if (_hardlink_resolver and episode.path)
+                _hardlink_resolver.resolve_episodes((episode,), refs)
+                if _hardlink_resolver
                 else None
-            ),
+            )
+            or RULE_VALUE_UNAVAILABLE,
             "media.year": series.year,
             "media_server.collections": _collections,
             **_media_server_genre_context(refs),

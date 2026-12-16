@@ -105,6 +105,7 @@ from backend.core.rule_engine import (
     evaluate_advanced_rule_state,
     normalize_rule_outcome,
     normalize_rule_target,
+    rule_uses_hardlink_count,
 )
 from backend.core.seerr_identity import seerr_config_id_of, seerr_user_id_of
 from backend.core.service_manager import service_manager
@@ -682,7 +683,9 @@ async def _select_auto_delete_eligible_candidate_ids(
         return eligible_ids, blocked_count, waiting_count
 
 
-def _candidate_target_key(candidate: ReclaimCandidate) -> tuple[str, int] | None:
+def _persisted_target_key(
+    candidate: ReclaimCandidate | ProtectedMedia,
+) -> tuple[str, int] | None:
     if candidate.media_type is MediaType.MOVIE:
         return (
             (TARGET_MOVIE_VERSION, candidate.movie_version_id)
@@ -731,7 +734,7 @@ def _preserve_unavailable_candidates(
     preserved = set(preserve_candidate_ids)
     if availability is not None:
         for candidate in candidates:
-            key = _candidate_target_key(candidate)
+            key = _persisted_target_key(candidate)
             unknown = set(candidate.matched_rule_ids or []) & (
                 availability.unavailable_rule_ids_by_target.get(key, set())
                 if key is not None
@@ -787,7 +790,7 @@ async def _revalidate_auto_delete_candidate_ids(
     *,
     pressure_rules: set[int] | None = None,
 ) -> _AutoDeleteRevalidationResult:
-    """Re-check watch and tag conditions that can change during the review period."""
+    """Re-check watch, tag, and hardlink conditions before dispatch."""
 
     if not candidate_ids:
         return _AutoDeleteRevalidationResult(candidate_ids=[])
@@ -845,11 +848,12 @@ async def _revalidate_auto_delete_candidate_ids(
         )
 
         applicable_by_candidate: dict[int, set[int]] = {}
-        tag_rules_by_candidate: dict[int, set[int]] = {}
-        tag_rule_ids = {
+        required_rules_by_candidate: dict[int, set[int]] = {}
+        required_rule_ids = {
             rule_id
             for rule_id, rule in rules_by_id.items()
             if _rule_uses_arr_tags(rule)
+            or (rule.enabled and rule_uses_hardlink_count(rule.definition))
         }
         affected: list[ReclaimCandidate] = []
         passthrough_ids: set[int] = set()
@@ -865,8 +869,8 @@ async def _revalidate_auto_delete_candidate_ids(
                 )
             }
             applicable_by_candidate[candidate.id] = applicable
-            tag_rules_by_candidate[candidate.id] = (
-                tag_rule_ids.intersection(candidate.matched_rule_ids or [])
+            required_rules_by_candidate[candidate.id] = (
+                required_rule_ids.intersection(candidate.matched_rule_ids or [])
                 if pressure_rules is None
                 else set()
             )
@@ -874,7 +878,7 @@ async def _revalidate_auto_delete_candidate_ids(
                 continue
             if (
                 pressure_rules is not None
-                or tag_rules_by_candidate[candidate.id]
+                or required_rules_by_candidate[candidate.id]
                 or any(
                     _rule_uses_watch_sensitive_fields(rules_by_id[rule_id])
                     for rule_id in applicable
@@ -904,13 +908,13 @@ async def _revalidate_auto_delete_candidate_ids(
             for candidate in affected
             for rule_id in (
                 applicable_by_candidate[candidate.id]
-                | tag_rules_by_candidate[candidate.id]
+                | required_rules_by_candidate[candidate.id]
             )
             if rules_by_id[rule_id].enabled
         }
         target_ids_by_scope: dict[str, set[int]] = defaultdict(set)
         for candidate in affected:
-            target_key = _candidate_target_key(candidate)
+            target_key = _persisted_target_key(candidate)
             if target_key is not None:
                 target_ids_by_scope[target_key[0]].add(target_key[1])
 
@@ -1002,19 +1006,19 @@ async def _revalidate_auto_delete_candidate_ids(
         unavailable_ids = set()
         revalidated_out = 0
         for candidate in affected:
-            target_key = _candidate_target_key(candidate)
+            target_key = _persisted_target_key(candidate)
             matched_rule_ids = (
                 matched_rule_ids_by_target.get(target_key, set())
                 if target_key is not None
                 else set()
             )
             applicable = applicable_by_candidate[candidate.id]
-            tag_rules = tag_rules_by_candidate[candidate.id]
+            required_rules = required_rules_by_candidate[candidate.id]
             authorized = matched_rule_ids & applicable
             # Ordinary dispatch still uses the candidate's recorded rules for
             # action and instance routing. Wait for the scan to remove stale
-            # tag rules even when another rule could authorize deletion.
-            if authorized and tag_rules <= matched_rule_ids:
+            # rules even when another rule could authorize deletion.
+            if authorized and required_rules <= matched_rule_ids:
                 retained_ids.add(candidate.id)
                 if pressure_rules is not None:
                     authorizing_rules[candidate.id] = {
@@ -1031,7 +1035,7 @@ async def _revalidate_auto_delete_candidate_ids(
             else:
                 revalidated_out += 1
                 unavailable_rules = (
-                    (applicable | tag_rules)
+                    (applicable | required_rules)
                     & preview.metadata.unavailable_rule_ids_by_target.get(
                         target_key, set()
                     )
@@ -1397,6 +1401,49 @@ async def collect_rule_preview_matches(
     return result.matches
 
 
+async def _activate_hardlink_resolver(
+    db: AsyncSession,
+    rules: Sequence[ReclaimRule],
+    path_mappings: list[dict[str, Any]],
+    target_ids_by_scope: Mapping[str, set[int]] | None = None,
+) -> None:
+    scopes = {
+        normalize_rule_target(rule)
+        for rule in rules
+        if rule_uses_hardlink_count(rule.definition)
+    }
+    if not scopes:
+        return
+
+    episode_paths: dict[int, list[tuple[str | None, str]]] = defaultdict(list)
+    tv_scopes = scopes - {TARGET_MOVIE_VERSION}
+    if tv_scopes:
+        statement = select(
+            EpisodeVersion.episode_id, EpisodeVersion.path, EpisodeVersion.service
+        )
+        if target_ids_by_scope is not None and tv_scopes <= target_ids_by_scope.keys():
+            columns = {
+                TARGET_SERIES: Season.series_id,
+                TARGET_SEASON: Episode.season_id,
+                TARGET_EPISODE: Episode.id,
+            }
+            statement = (
+                statement.join(Episode, Episode.id == EpisodeVersion.episode_id)
+                .join(Season, Season.id == Episode.season_id)
+                .where(
+                    or_(
+                        *(
+                            columns[scope].in_(target_ids_by_scope[scope])
+                            for scope in tv_scopes
+                        )
+                    )
+                )
+            )
+        for episode_id, path, service in (await db.execute(statement)).all():
+            episode_paths[episode_id].append((path, service.value))
+    HardlinkResolver(path_mappings, episode_paths=episode_paths).activate()
+
+
 async def _collect_rule_match_records(
     db: AsyncSession,
     rules: list[ReclaimRule],
@@ -1504,7 +1551,7 @@ async def collect_rule_preview_matches_with_metadata(
         arr_entries=await _load_arr_disk_space(),
         path_mappings=_path_mappings,
     ).activate()
-    HardlinkResolver(path_mappings=_path_mappings).activate()
+    await _activate_hardlink_resolver(db, rules, _path_mappings, target_ids_by_scope)
     sonarr_series_snapshot = _SonarrSeriesSnapshot()
     await _refresh_arr_tags_for_rules(
         list(rules),
@@ -1658,9 +1705,14 @@ async def _reconcile_rule_managed_protections(
 ) -> tuple[int, int, int]:
     preserve_rule_ids = preserve_rule_ids or set()
     preserve_rule_series_keys = preserve_rule_series_keys or set()
+    hardlink_rules = {
+        rule.id for rule in rules if rule_uses_hardlink_count(rule.definition)
+    }
+    availability = RulePreviewMatchMetadata() if hardlink_rules else None
     records = await _collect_rule_match_records(
         db,
         rules,
+        preview_metadata=availability,
         exclude_favorites=False,
         exclude_protected=False,
     )
@@ -1746,6 +1798,12 @@ async def _reconcile_rule_managed_protections(
     for row in existing.values():
         if row.source_rule_id in preserve_rule_ids:
             continue
+        if availability is not None and row.source_rule_id in hardlink_rules:
+            target = _persisted_target_key(row)
+            if target and row.source_rule_id in (
+                availability.unavailable_rule_ids_by_target.get(target, set())
+            ):
+                continue
         if (
             row.source_rule_id is not None
             and row.series_id is not None
@@ -6500,7 +6558,7 @@ async def _scan_with_db_impl(
             arr_entries=await _load_arr_disk_space(),
             path_mappings=_path_mappings,
         ).activate()
-        HardlinkResolver(path_mappings=_path_mappings).activate()
+        await _activate_hardlink_resolver(db, rules, _path_mappings)
         sonarr_series_snapshot = _SonarrSeriesSnapshot()
         await _refresh_arr_tags_for_rules(
             list(rules),
