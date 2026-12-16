@@ -84,6 +84,8 @@ Each field is only allowed in some scopes. Check the **Scopes** column on [Rule 
 
 `version` is always `1`. `root` is a group.
 
+Set the optional `watch_history` key to `"any_copy"` to include recorded watches from before the current copy was added. The default, `"current_copy"`, discards those timestamps when evaluating watch dates, **Never watched**, and season or series watch progress. **View count** always uses the recorded count.
+
 ### Group
 
 | Key | Value |

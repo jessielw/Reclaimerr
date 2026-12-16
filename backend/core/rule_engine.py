@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import shutil
+import stat
 from collections.abc import Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -183,6 +185,7 @@ FIELD_LABELS: dict[str, str] = {
     "media.path": "Path",
     "media.file_name": "Filename",
     "media.size": "Size",
+    "media.hardlink_count": "Hardlink count",
     "media.year": "Year",
     "media.container": "Container",
     "media.days_since_added": "Days since added",
@@ -403,6 +406,7 @@ NUMERIC_FIELDS = {
     "playback_history.unique_user_count",
     "playback_history.days_since_last_completed",
     "media.size",
+    "media.hardlink_count",
     "media.year",
     "media.days_since_added",
     "arr.days_since_file_added",
@@ -501,6 +505,7 @@ FIELD_NUMERIC_BOUNDS: dict[str, tuple[float, float | None, bool]] = {
     "letterboxd.vote_count": (0, None, True),
     "anilist.popularity": (0, None, True),
     "anilist.favourites": (0, None, True),
+    "media.hardlink_count": (1, None, True),
 }
 
 # Fields whose stored scale differs from the scale the provider publishes.
@@ -755,6 +760,7 @@ TARGET_SCOPE_ALLOWED_FIELDS: dict[str, set[str]] = {
         "media.file_name",
         "media.path",
         "media.size",
+        "media.hardlink_count",
         "media.year",
         "media_server.collections",
         "media_server.user_rating",
@@ -840,6 +846,7 @@ TARGET_SCOPE_ALLOWED_FIELDS: dict[str, set[str]] = {
         "media.file_name",
         "media.path",
         "media.size",
+        "media.hardlink_count",
         "media.year",
         "media_server.collections",
         "media_server.user_rating",
@@ -922,6 +929,7 @@ TARGET_SCOPE_ALLOWED_FIELDS: dict[str, set[str]] = {
         "media.file_name",
         "media.path",
         "media.size",
+        "media.hardlink_count",
         "media.year",
         "media_server.collections",
         "media_server.user_rating",
@@ -1015,6 +1023,7 @@ TARGET_SCOPE_ALLOWED_FIELDS: dict[str, set[str]] = {
         "media.file_name",
         "media.path",
         "media.size",
+        "media.hardlink_count",
         "media.year",
         "media_server.collections",
         "media_server.user_rating",
@@ -1244,6 +1253,111 @@ class DiskStatsResolver:
         if mount == "/":
             return path.startswith("/")
         return path == mount or path.startswith(mount + "/")
+
+
+class HardlinkResolver:
+    """Resolves local filesystem hardlink counts (st_nlink) for one scan run.
+
+    Instantiate once at scan or preview start with the active path mappings and
+    call ``activate()`` to install it for the current async context. Results are
+    cached per ``(normalized_path, media_service_type)`` for the duration of the
+    run. Unmounted paths, non-regular files, and filesystems that report
+    ``st_ino == 0`` return ``None`` so cleanup rules fail closed.
+    """
+
+    _ctx: ContextVar[HardlinkResolver | None] = ContextVar(
+        "hardlink_resolver", default=None
+    )
+
+    __slots__ = ("_path_mappings", "_episode_paths", "_cache")
+
+    def __init__(
+        self,
+        path_mappings: list[dict[str, Any]] | None = None,
+        *,
+        episode_paths: Mapping[int, list[tuple[str | None, str]]] | None = None,
+    ) -> None:
+        self._path_mappings: list[dict[str, Any]] = sorted(
+            path_mappings or [], key=lambda m: -len(str(m.get("source_prefix") or ""))
+        )
+        self._episode_paths = episode_paths or {}
+        self._cache: dict[tuple[str, str | None], int | None] = {}
+
+    def activate(self) -> None:
+        """Install this resolver for the current async context."""
+        HardlinkResolver._ctx.set(self)
+
+    @classmethod
+    def current(cls) -> HardlinkResolver | None:
+        """Return the resolver active in the current async context, or None."""
+        return cls._ctx.get()
+
+    def resolve(
+        self,
+        path: str,
+        *,
+        media_service_type: str | None = None,
+    ) -> int | None:
+        """Return ``st_nlink`` for the local file at *path*, or ``None``."""
+        normalized_path = normalize_fpath(path, strip_ending_slash=True)
+        cache_key = (normalized_path, media_service_type)
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
+        result = self._stat_nlink(path, media_service_type=media_service_type)
+        self._cache[cache_key] = result
+        return result
+
+    def resolve_max(
+        self,
+        paths: Iterable[tuple[str | None, str | None]],
+    ) -> int | None:
+        """Return the maximum ``st_nlink`` across *paths*, failing closed if any is unavailable."""
+        max_links: int | None = None
+        for path, media_service_type in paths:
+            nlink = (
+                self.resolve(path, media_service_type=media_service_type)
+                if path
+                else None
+            )
+            if nlink is None:
+                return None
+            if max_links is None or nlink > max_links:
+                max_links = nlink
+        return max_links
+
+    def resolve_episodes(
+        self, episodes: Iterable[Episode], refs: Iterable[Any]
+    ) -> int | None:
+        """Count all known files, falling back to the primary path for legacy rows."""
+
+        def paths() -> Iterator[tuple[str | None, str | None]]:
+            for episode in episodes:
+                versions = self._episode_paths.get(episode.id, [])
+                yield from versions
+                if not versions or (
+                    episode.path and all(path != episode.path for path, _ in versions)
+                ):
+                    yield episode.path, _media_service_type_for_path(episode.path, refs)
+
+        return self.resolve_max(paths())
+
+    def _stat_nlink(self, path: str, *, media_service_type: str | None) -> int | None:
+        local_path = resolve_path(
+            path,
+            self._path_mappings,
+            service_type=media_service_type,
+            warn_missing=False,
+        )
+        if local_path is None:
+            return None
+        try:
+            st = os.stat(local_path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_ino == 0 or st.st_nlink < 1:
+            return None
+        return st.st_nlink
 
 
 class ArrRuleDataResolver:
@@ -2102,6 +2216,11 @@ def validate_rule_definition(
         raise ValueError("Rule definition is required")
     if not _has_valid_definition(definition):
         raise ValueError("Rule definition must include a root group")
+    if definition.get("watch_history", "current_copy") not in (
+        "current_copy",
+        "any_copy",
+    ):
+        raise ValueError("Watch history must be current_copy or any_copy")
     _validate_node(definition["root"])
     if not _has_enabled_condition(definition["root"]):
         raise ValueError("Rule must include at least one enabled condition")
@@ -2548,6 +2667,11 @@ def _rule_uses_disk_fields(definition: RuleDefinition | None) -> bool:
     )
 
 
+def rule_uses_hardlink_count(definition: RuleDefinition | None) -> bool:
+    """Return True if the rule definition references media.hardlink_count."""
+    return bool(collect_rule_conditions(definition, field="media.hardlink_count"))
+
+
 def _collection_names_from_series_refs(refs: Iterable[Any]) -> list[str]:
     names: list[str] = []
     for ref in refs:
@@ -2869,7 +2993,13 @@ def _build_context(
 ) -> dict[str, Any]:
     """Build the context dictionary for evaluating a rule against a specific target scope."""
     now = datetime.now(UTC)
+    any_copy = bool(rule and (rule.definition or {}).get("watch_history") == "any_copy")
     _resolver = DiskStatsResolver.current() if compute_disk else None
+    _hardlink_resolver = (
+        HardlinkResolver.current()
+        if rule is None or rule_uses_hardlink_count(rule.definition)
+        else None
+    )
     _seerr_resolver = SeerrRequestResolver.current()
     _sonarr_resolver = SonarrRuleDataResolver.current()
     _playback_resolver = PlaybackHistoryResolver.current()
@@ -2890,8 +3020,6 @@ def _build_context(
             if (_resolver and version.path)
             else None
         )
-        _added = version.added_at or movie.added_at
-        _last_viewed = _effective_last_viewed(movie.last_viewed_at, _added)
         _file_name = version.file_name or _path_basename(version.path)
         _favorite_users = (
             _favorites_resolver.usernames(MediaType.MOVIE, movie.tmdb_id)
@@ -2919,6 +3047,14 @@ def _build_context(
             "media.path": [version.path] if version.path else [],
             "media.file_name": [_file_name] if _file_name else [],
             "media.size": size,
+            "media.hardlink_count": (
+                _hardlink_resolver.resolve(
+                    version.path, media_service_type=version.service.value
+                )
+                if (_hardlink_resolver and version.path)
+                else None
+            )
+            or RULE_VALUE_UNAVAILABLE,
             "media.year": movie.year,
             "media.container": version.container,
             "media_server.collections": version.media_server_collection_names or [],
@@ -2930,11 +3066,11 @@ def _build_context(
             "arr.days_since_first_import": _days_between(
                 movie.arr_first_import_at, now
             ),
-            "watch.view_count": movie.view_count,
-            "watch.last_viewed_at": _last_viewed,
-            "watch.days_since_last_watched": _days_between(_last_viewed, now),
-            "watch.never_watched": _never_watched(
-                movie.view_count, movie.last_viewed_at, _added
+            **_watch_context(
+                movie.view_count,
+                movie.last_viewed_at,
+                None if any_copy else version.added_at or movie.added_at,
+                now,
             ),
             **_playback_context(_playback_resolver, TARGET_MOVIE_VERSION, version.id),
             **_user_scoped_playback_context(
@@ -3091,7 +3227,6 @@ def _build_context(
             if (_resolver and _series_path)
             else None
         )
-        _last_viewed = _effective_last_viewed(series.last_viewed_at, series.added_at)
         _favorite_users = (
             _favorites_resolver.usernames(MediaType.SERIES, series.tmdb_id)
             if _favorites_resolver
@@ -3102,13 +3237,24 @@ def _build_context(
             if isinstance(_favorite_users, list)
             else RULE_VALUE_UNAVAILABLE
         )
-        series_fully_watched, series_watched_percent = _series_watch_progress(series)
+        series_fully_watched, series_watched_percent = _series_watch_progress(
+            series, any_copy=any_copy
+        )
         return {
             "library.id": [ref.library_id for ref in refs if ref.library_id],
             "media.title": series.title,
             "media.path": [ref.path for ref in refs if ref.path],
             "media.file_name": _series_file_names,
             "media.size": series.size,
+            "media.hardlink_count": (
+                _hardlink_resolver.resolve_episodes(
+                    (ep for s_item in series.seasons for ep in s_item.episodes),
+                    refs,
+                )
+                if _hardlink_resolver
+                else None
+            )
+            or RULE_VALUE_UNAVAILABLE,
             "media.year": series.year,
             "media_server.collections": _collections,
             **_media_server_genre_context(refs),
@@ -3117,11 +3263,11 @@ def _build_context(
             "arr.days_since_first_import": _days_between(
                 series.arr_first_import_at, now
             ),
-            "watch.view_count": series.view_count,
-            "watch.last_viewed_at": _last_viewed,
-            "watch.days_since_last_watched": _days_between(_last_viewed, now),
-            "watch.never_watched": _never_watched(
-                series.view_count, series.last_viewed_at, series.added_at
+            **_watch_context(
+                series.view_count,
+                series.last_viewed_at,
+                None if any_copy else series.added_at,
+                now,
             ),
             **_playback_context(_playback_resolver, TARGET_SERIES, series.id),
             **_user_scoped_playback_context(
@@ -3277,7 +3423,9 @@ def _build_context(
         non_special_nums = sorted(
             s.season_number for s in (series.seasons or []) if s.season_number > 0
         )
-        season_fully_watched, season_watched_percent = _season_watch_progress(season)
+        season_fully_watched, season_watched_percent = _season_watch_progress(
+            season, any_copy=any_copy
+        )
         max_season = non_special_nums[-1] if non_special_nums else 0
         if season.season_number > 0 and season.season_number in non_special_nums:
             seasons_from_latest: int | None = (
@@ -3299,7 +3447,6 @@ def _build_context(
             if (_resolver and season.path)
             else None
         )
-        _last_viewed = _effective_last_viewed(season.last_viewed_at, season.added_at)
         _favorite_users = (
             _favorites_resolver.usernames(MediaType.SERIES, series.tmdb_id)
             if _favorites_resolver
@@ -3322,16 +3469,22 @@ def _build_context(
             ),
             "media.file_name": [_season_file_name] if _season_file_name else [],
             "media.size": season.size,
+            "media.hardlink_count": (
+                _hardlink_resolver.resolve_episodes(season.episodes, refs)
+                if _hardlink_resolver
+                else None
+            )
+            or RULE_VALUE_UNAVAILABLE,
             "media.year": series.year,
             "media_server.collections": _collections,
             **_media_server_genre_context(refs),
             "media.days_since_added": _days_between(season.added_at, now),
             "arr.days_since_file_added": _days_between(season.arr_added_at, now),
-            "watch.view_count": season.view_count,
-            "watch.last_viewed_at": _last_viewed,
-            "watch.days_since_last_watched": _days_between(_last_viewed, now),
-            "watch.never_watched": _never_watched(
-                season.view_count, season.last_viewed_at, season.added_at
+            **_watch_context(
+                season.view_count,
+                season.last_viewed_at,
+                None if any_copy else season.added_at,
+                now,
             ),
             **_playback_context(_playback_resolver, TARGET_SEASON, season.id),
             **_user_scoped_playback_context(
@@ -3361,7 +3514,7 @@ def _build_context(
             "season.seasons_from_latest": seasons_from_latest,
             "season.is_oldest_season": is_oldest_season,
             "season.days_since_watched_this_or_earlier": _days_since_watched_this_or_earlier(
-                series, season.season_number, now
+                series, season.season_number, now, any_copy=any_copy
             ),
             **_sonarr_season_context(
                 _sonarr_resolver, series.id, season.season_number, now, TARGET_SEASON
@@ -3517,7 +3670,7 @@ def _build_context(
         _collections = _collection_names_from_series_refs(refs)
         _episode_file_name = _path_basename(episode.path)
         season_fully_watched_ep, season_watched_percent_ep = _season_watch_progress(
-            season
+            season, any_copy=any_copy
         )
         non_special_nums_ep = sorted(
             s.season_number for s in (series.seasons or []) if s.season_number > 0
@@ -3545,9 +3698,6 @@ def _build_context(
             if (_resolver and episode.path)
             else None
         )
-        _last_viewed_ep = _effective_last_viewed(
-            episode.last_viewed_at, season.added_at
-        )
         _favorite_users = (
             _favorites_resolver.usernames(MediaType.SERIES, series.tmdb_id)
             if _favorites_resolver
@@ -3564,16 +3714,22 @@ def _build_context(
             "media.path": [episode.path] if episode.path else [],
             "media.file_name": [_episode_file_name] if _episode_file_name else [],
             "media.size": episode.size,
+            "media.hardlink_count": (
+                _hardlink_resolver.resolve_episodes((episode,), refs)
+                if _hardlink_resolver
+                else None
+            )
+            or RULE_VALUE_UNAVAILABLE,
             "media.year": series.year,
             "media_server.collections": _collections,
             **_media_server_genre_context(refs),
             "media.days_since_added": _days_between(season.added_at, now),
             "arr.days_since_file_added": _days_between(episode.arr_added_at, now),
-            "watch.view_count": episode.view_count,
-            "watch.last_viewed_at": _last_viewed_ep,
-            "watch.days_since_last_watched": _days_between(_last_viewed_ep, now),
-            "watch.never_watched": _never_watched(
-                episode.view_count, episode.last_viewed_at, season.added_at
+            **_watch_context(
+                episode.view_count,
+                episode.last_viewed_at,
+                None if any_copy else season.added_at,
+                now,
             ),
             **_playback_context(_playback_resolver, TARGET_EPISODE, episode.id),
             **_user_scoped_playback_context(
@@ -3615,7 +3771,7 @@ def _build_context(
             "season.seasons_from_latest": seasons_from_latest_ep,
             "season.is_oldest_season": is_oldest_season_ep,
             "season.days_since_watched_this_or_earlier": _days_since_watched_this_or_earlier(
-                series, season.season_number, now
+                series, season.season_number, now, any_copy=any_copy
             ),
             **_sonarr_season_context(
                 _sonarr_resolver, series.id, season.season_number, now, TARGET_EPISODE
@@ -4168,14 +4324,13 @@ def _effective_last_viewed(
 
 
 def _days_since_watched_this_or_earlier(
-    series: Series, season_number: int, now: datetime
+    series: Series, season_number: int, now: datetime, *, any_copy: bool
 ) -> int | None:
     """Return days since the latest watch in this or any earlier regular season.
 
     Seasons are ordered by number and specials are ignored. Each season's watch
-    time is already merged across users and media servers, and one from before
-    the season's current copy was added does not count. None means none of
-    these seasons has been watched.
+    time is already merged across users and media servers. In current-copy mode
+    it must be at least as recent as the season's added date.
     """
     if season_number <= 0:
         return None
@@ -4184,42 +4339,50 @@ def _days_since_watched_this_or_earlier(
             last_viewed
             for s in series.seasons or []
             if 0 < s.season_number <= season_number
-            and (last_viewed := _effective_last_viewed(s.last_viewed_at, s.added_at))
+            and (
+                last_viewed := _effective_last_viewed(
+                    s.last_viewed_at, None if any_copy else s.added_at
+                )
+            )
         ),
         default=None,
     )
     return _days_between(latest, now)
 
 
-def _never_watched(
+def _watch_context(
     view_count: int | None,
     last_viewed_at: datetime | None,
-    added_at: datetime | None,
-) -> bool:
-    """Return whether neither the view count nor watch timestamp proves a watch.
+    watch_cutoff: datetime | None,
+    now: datetime,
+) -> dict[str, Any]:
+    """Build the watch fields for a target with an optional added-date cutoff."""
+    effective_last_viewed = _effective_last_viewed(last_viewed_at, watch_cutoff)
 
-    Providers can report a valid timestamp with a zero count (notably for series),
-    or a positive count without a timestamp. Either is evidence that the item was
-    watched. A timestamp from before the current copy was added remains stale and
-    intentionally treats that copy as never watched.
-    """
-    effective_last_viewed = _effective_last_viewed(last_viewed_at, added_at)
-    if effective_last_viewed is not None:
-        return False
-    if last_viewed_at is not None:
-        return True
-    return (view_count or 0) == 0
+    # Providers can report a timestamp with a zero count, or a positive count
+    # without a timestamp. When there is a timestamp, use it to judge staleness.
+    watched = (
+        effective_last_viewed is not None
+        if last_viewed_at is not None
+        else (view_count or 0) != 0
+    )
+    return {
+        "watch.view_count": view_count,
+        "watch.last_viewed_at": effective_last_viewed,
+        "watch.days_since_last_watched": _days_between(effective_last_viewed, now),
+        "watch.never_watched": not watched,
+    }
 
 
-def _season_watch_counts(season: Season) -> tuple[int, int] | None:
+def _season_watch_counts(season: Season, *, any_copy: bool) -> tuple[int, int] | None:
     """Return (watched, expected) episode counts for a season, or None if unknown.
 
     Sonarr's canonical episode inventory is the denominator. This prevents a season
     with every downloaded episode watched from appearing complete while Sonarr knows
     about missing or future episodes.
 
-    Staleness is judged per episode, since replacing one file must not discard the
-    recorded watch state of the rest of the season.
+    In current-copy mode, staleness is judged per episode so replacing one file
+    preserves the recorded watch state of the rest of the season.
     """
     expected_episode_numbers = set(season.sonarr_episode_numbers or [])
     if not expected_episode_numbers:
@@ -4234,7 +4397,8 @@ def _season_watch_counts(season: Season) -> tuple[int, int] | None:
         # would let one upgraded episode mark every other episode in the season
         # as never watched. Fall back to the season only when unknown.
         effective_last_viewed = _effective_last_viewed(
-            episode.last_viewed_at, episode.added_at or season.added_at
+            episode.last_viewed_at,
+            None if any_copy else episode.added_at or season.added_at,
         )
         if effective_last_viewed is not None:
             watched_episode_numbers.add(episode.episode_number)
@@ -4255,12 +4419,16 @@ def _watch_progress(counts: tuple[int, int] | None) -> tuple[bool | None, float 
     return watched >= expected, round((watched / expected) * 100, 2)
 
 
-def _season_watch_progress(season: Season) -> tuple[bool | None, float | None]:
+def _season_watch_progress(
+    season: Season, *, any_copy: bool = False
+) -> tuple[bool | None, float | None]:
     """Return season watch completion as (fully_watched, watched_percent)."""
-    return _watch_progress(_season_watch_counts(season))
+    return _watch_progress(_season_watch_counts(season, any_copy=any_copy))
 
 
-def _series_watch_progress(series: Series) -> tuple[bool | None, float | None]:
+def _series_watch_progress(
+    series: Series, *, any_copy: bool
+) -> tuple[bool | None, float | None]:
     """Return whole-series watch completion as (fully_watched, watched_percent).
 
     Every regular season has to be answerable for the series to be: a single
@@ -4281,7 +4449,7 @@ def _series_watch_progress(series: Series) -> tuple[bool | None, float | None]:
     watched_total = 0
     expected_total = 0
     for season in regular_seasons:
-        counts = _season_watch_counts(season)
+        counts = _season_watch_counts(season, any_copy=any_copy)
         if counts is None:
             return None, None
         watched_total += counts[0]

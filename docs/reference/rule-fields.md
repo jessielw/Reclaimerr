@@ -38,6 +38,7 @@ Operators: `equals`, `exists`, `greater_than`, `greater_than_or_equal`, `less_th
 | `letterboxd.vote_count` | Letterboxd votes | all | whole number >= 0 |
 | `media.days_since_added` | Days since added | all | days |
 | `media.duration` | Duration (ms) | movie_version | milliseconds |
+| `media.hardlink_count` | Hardlink count | all | whole number >= 1 |
 | `media.size` | Size | all | bytes |
 | `media.year` | Year | all |  |
 | `media_server.user_rating` | Media server user rating | all | number 0-10 |
