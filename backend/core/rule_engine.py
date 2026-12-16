@@ -2102,6 +2102,11 @@ def validate_rule_definition(
         raise ValueError("Rule definition is required")
     if not _has_valid_definition(definition):
         raise ValueError("Rule definition must include a root group")
+    if definition.get("watch_history", "current_copy") not in (
+        "current_copy",
+        "any_copy",
+    ):
+        raise ValueError("Watch history must be current_copy or any_copy")
     _validate_node(definition["root"])
     if not _has_enabled_condition(definition["root"]):
         raise ValueError("Rule must include at least one enabled condition")
@@ -2869,6 +2874,7 @@ def _build_context(
 ) -> dict[str, Any]:
     """Build the context dictionary for evaluating a rule against a specific target scope."""
     now = datetime.now(UTC)
+    any_copy = bool(rule and (rule.definition or {}).get("watch_history") == "any_copy")
     _resolver = DiskStatsResolver.current() if compute_disk else None
     _seerr_resolver = SeerrRequestResolver.current()
     _sonarr_resolver = SonarrRuleDataResolver.current()
@@ -2890,8 +2896,6 @@ def _build_context(
             if (_resolver and version.path)
             else None
         )
-        _added = version.added_at or movie.added_at
-        _last_viewed = _effective_last_viewed(movie.last_viewed_at, _added)
         _file_name = version.file_name or _path_basename(version.path)
         _favorite_users = (
             _favorites_resolver.usernames(MediaType.MOVIE, movie.tmdb_id)
@@ -2930,11 +2934,11 @@ def _build_context(
             "arr.days_since_first_import": _days_between(
                 movie.arr_first_import_at, now
             ),
-            "watch.view_count": movie.view_count,
-            "watch.last_viewed_at": _last_viewed,
-            "watch.days_since_last_watched": _days_between(_last_viewed, now),
-            "watch.never_watched": _never_watched(
-                movie.view_count, movie.last_viewed_at, _added
+            **_watch_context(
+                movie.view_count,
+                movie.last_viewed_at,
+                None if any_copy else version.added_at or movie.added_at,
+                now,
             ),
             **_playback_context(_playback_resolver, TARGET_MOVIE_VERSION, version.id),
             **_user_scoped_playback_context(
@@ -3091,7 +3095,6 @@ def _build_context(
             if (_resolver and _series_path)
             else None
         )
-        _last_viewed = _effective_last_viewed(series.last_viewed_at, series.added_at)
         _favorite_users = (
             _favorites_resolver.usernames(MediaType.SERIES, series.tmdb_id)
             if _favorites_resolver
@@ -3102,7 +3105,9 @@ def _build_context(
             if isinstance(_favorite_users, list)
             else RULE_VALUE_UNAVAILABLE
         )
-        series_fully_watched, series_watched_percent = _series_watch_progress(series)
+        series_fully_watched, series_watched_percent = _series_watch_progress(
+            series, any_copy=any_copy
+        )
         return {
             "library.id": [ref.library_id for ref in refs if ref.library_id],
             "media.title": series.title,
@@ -3117,11 +3122,11 @@ def _build_context(
             "arr.days_since_first_import": _days_between(
                 series.arr_first_import_at, now
             ),
-            "watch.view_count": series.view_count,
-            "watch.last_viewed_at": _last_viewed,
-            "watch.days_since_last_watched": _days_between(_last_viewed, now),
-            "watch.never_watched": _never_watched(
-                series.view_count, series.last_viewed_at, series.added_at
+            **_watch_context(
+                series.view_count,
+                series.last_viewed_at,
+                None if any_copy else series.added_at,
+                now,
             ),
             **_playback_context(_playback_resolver, TARGET_SERIES, series.id),
             **_user_scoped_playback_context(
@@ -3277,7 +3282,9 @@ def _build_context(
         non_special_nums = sorted(
             s.season_number for s in (series.seasons or []) if s.season_number > 0
         )
-        season_fully_watched, season_watched_percent = _season_watch_progress(season)
+        season_fully_watched, season_watched_percent = _season_watch_progress(
+            season, any_copy=any_copy
+        )
         max_season = non_special_nums[-1] if non_special_nums else 0
         if season.season_number > 0 and season.season_number in non_special_nums:
             seasons_from_latest: int | None = (
@@ -3299,7 +3306,6 @@ def _build_context(
             if (_resolver and season.path)
             else None
         )
-        _last_viewed = _effective_last_viewed(season.last_viewed_at, season.added_at)
         _favorite_users = (
             _favorites_resolver.usernames(MediaType.SERIES, series.tmdb_id)
             if _favorites_resolver
@@ -3327,11 +3333,11 @@ def _build_context(
             **_media_server_genre_context(refs),
             "media.days_since_added": _days_between(season.added_at, now),
             "arr.days_since_file_added": _days_between(season.arr_added_at, now),
-            "watch.view_count": season.view_count,
-            "watch.last_viewed_at": _last_viewed,
-            "watch.days_since_last_watched": _days_between(_last_viewed, now),
-            "watch.never_watched": _never_watched(
-                season.view_count, season.last_viewed_at, season.added_at
+            **_watch_context(
+                season.view_count,
+                season.last_viewed_at,
+                None if any_copy else season.added_at,
+                now,
             ),
             **_playback_context(_playback_resolver, TARGET_SEASON, season.id),
             **_user_scoped_playback_context(
@@ -3361,7 +3367,7 @@ def _build_context(
             "season.seasons_from_latest": seasons_from_latest,
             "season.is_oldest_season": is_oldest_season,
             "season.days_since_watched_this_or_earlier": _days_since_watched_this_or_earlier(
-                series, season.season_number, now
+                series, season.season_number, now, any_copy=any_copy
             ),
             **_sonarr_season_context(
                 _sonarr_resolver, series.id, season.season_number, now, TARGET_SEASON
@@ -3517,7 +3523,7 @@ def _build_context(
         _collections = _collection_names_from_series_refs(refs)
         _episode_file_name = _path_basename(episode.path)
         season_fully_watched_ep, season_watched_percent_ep = _season_watch_progress(
-            season
+            season, any_copy=any_copy
         )
         non_special_nums_ep = sorted(
             s.season_number for s in (series.seasons or []) if s.season_number > 0
@@ -3545,9 +3551,6 @@ def _build_context(
             if (_resolver and episode.path)
             else None
         )
-        _last_viewed_ep = _effective_last_viewed(
-            episode.last_viewed_at, season.added_at
-        )
         _favorite_users = (
             _favorites_resolver.usernames(MediaType.SERIES, series.tmdb_id)
             if _favorites_resolver
@@ -3569,11 +3572,11 @@ def _build_context(
             **_media_server_genre_context(refs),
             "media.days_since_added": _days_between(season.added_at, now),
             "arr.days_since_file_added": _days_between(episode.arr_added_at, now),
-            "watch.view_count": episode.view_count,
-            "watch.last_viewed_at": _last_viewed_ep,
-            "watch.days_since_last_watched": _days_between(_last_viewed_ep, now),
-            "watch.never_watched": _never_watched(
-                episode.view_count, episode.last_viewed_at, season.added_at
+            **_watch_context(
+                episode.view_count,
+                episode.last_viewed_at,
+                None if any_copy else season.added_at,
+                now,
             ),
             **_playback_context(_playback_resolver, TARGET_EPISODE, episode.id),
             **_user_scoped_playback_context(
@@ -3615,7 +3618,7 @@ def _build_context(
             "season.seasons_from_latest": seasons_from_latest_ep,
             "season.is_oldest_season": is_oldest_season_ep,
             "season.days_since_watched_this_or_earlier": _days_since_watched_this_or_earlier(
-                series, season.season_number, now
+                series, season.season_number, now, any_copy=any_copy
             ),
             **_sonarr_season_context(
                 _sonarr_resolver, series.id, season.season_number, now, TARGET_EPISODE
@@ -4168,14 +4171,13 @@ def _effective_last_viewed(
 
 
 def _days_since_watched_this_or_earlier(
-    series: Series, season_number: int, now: datetime
+    series: Series, season_number: int, now: datetime, *, any_copy: bool
 ) -> int | None:
     """Return days since the latest watch in this or any earlier regular season.
 
     Seasons are ordered by number and specials are ignored. Each season's watch
-    time is already merged across users and media servers, and one from before
-    the season's current copy was added does not count. None means none of
-    these seasons has been watched.
+    time is already merged across users and media servers. In current-copy mode
+    it must be at least as recent as the season's added date.
     """
     if season_number <= 0:
         return None
@@ -4184,42 +4186,50 @@ def _days_since_watched_this_or_earlier(
             last_viewed
             for s in series.seasons or []
             if 0 < s.season_number <= season_number
-            and (last_viewed := _effective_last_viewed(s.last_viewed_at, s.added_at))
+            and (
+                last_viewed := _effective_last_viewed(
+                    s.last_viewed_at, None if any_copy else s.added_at
+                )
+            )
         ),
         default=None,
     )
     return _days_between(latest, now)
 
 
-def _never_watched(
+def _watch_context(
     view_count: int | None,
     last_viewed_at: datetime | None,
-    added_at: datetime | None,
-) -> bool:
-    """Return whether neither the view count nor watch timestamp proves a watch.
+    watch_cutoff: datetime | None,
+    now: datetime,
+) -> dict[str, Any]:
+    """Build the watch fields for a target with an optional added-date cutoff."""
+    effective_last_viewed = _effective_last_viewed(last_viewed_at, watch_cutoff)
 
-    Providers can report a valid timestamp with a zero count (notably for series),
-    or a positive count without a timestamp. Either is evidence that the item was
-    watched. A timestamp from before the current copy was added remains stale and
-    intentionally treats that copy as never watched.
-    """
-    effective_last_viewed = _effective_last_viewed(last_viewed_at, added_at)
-    if effective_last_viewed is not None:
-        return False
-    if last_viewed_at is not None:
-        return True
-    return (view_count or 0) == 0
+    # Providers can report a timestamp with a zero count, or a positive count
+    # without a timestamp. When there is a timestamp, use it to judge staleness.
+    watched = (
+        effective_last_viewed is not None
+        if last_viewed_at is not None
+        else (view_count or 0) != 0
+    )
+    return {
+        "watch.view_count": view_count,
+        "watch.last_viewed_at": effective_last_viewed,
+        "watch.days_since_last_watched": _days_between(effective_last_viewed, now),
+        "watch.never_watched": not watched,
+    }
 
 
-def _season_watch_counts(season: Season) -> tuple[int, int] | None:
+def _season_watch_counts(season: Season, *, any_copy: bool) -> tuple[int, int] | None:
     """Return (watched, expected) episode counts for a season, or None if unknown.
 
     Sonarr's canonical episode inventory is the denominator. This prevents a season
     with every downloaded episode watched from appearing complete while Sonarr knows
     about missing or future episodes.
 
-    Staleness is judged per episode, since replacing one file must not discard the
-    recorded watch state of the rest of the season.
+    In current-copy mode, staleness is judged per episode so replacing one file
+    preserves the recorded watch state of the rest of the season.
     """
     expected_episode_numbers = set(season.sonarr_episode_numbers or [])
     if not expected_episode_numbers:
@@ -4234,7 +4244,8 @@ def _season_watch_counts(season: Season) -> tuple[int, int] | None:
         # would let one upgraded episode mark every other episode in the season
         # as never watched. Fall back to the season only when unknown.
         effective_last_viewed = _effective_last_viewed(
-            episode.last_viewed_at, episode.added_at or season.added_at
+            episode.last_viewed_at,
+            None if any_copy else episode.added_at or season.added_at,
         )
         if effective_last_viewed is not None:
             watched_episode_numbers.add(episode.episode_number)
@@ -4255,12 +4266,16 @@ def _watch_progress(counts: tuple[int, int] | None) -> tuple[bool | None, float 
     return watched >= expected, round((watched / expected) * 100, 2)
 
 
-def _season_watch_progress(season: Season) -> tuple[bool | None, float | None]:
+def _season_watch_progress(
+    season: Season, *, any_copy: bool = False
+) -> tuple[bool | None, float | None]:
     """Return season watch completion as (fully_watched, watched_percent)."""
-    return _watch_progress(_season_watch_counts(season))
+    return _watch_progress(_season_watch_counts(season, any_copy=any_copy))
 
 
-def _series_watch_progress(series: Series) -> tuple[bool | None, float | None]:
+def _series_watch_progress(
+    series: Series, *, any_copy: bool
+) -> tuple[bool | None, float | None]:
     """Return whole-series watch completion as (fully_watched, watched_percent).
 
     Every regular season has to be answerable for the series to be: a single
@@ -4281,7 +4296,7 @@ def _series_watch_progress(series: Series) -> tuple[bool | None, float | None]:
     watched_total = 0
     expected_total = 0
     for season in regular_seasons:
-        counts = _season_watch_counts(season)
+        counts = _season_watch_counts(season, any_copy=any_copy)
         if counts is None:
             return None, None
         watched_total += counts[0]

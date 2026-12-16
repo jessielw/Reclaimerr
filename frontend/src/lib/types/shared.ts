@@ -657,6 +657,7 @@ export type RuleNode = RuleCondition | RuleGroup;
 export interface RuleDefinition {
   version: number;
   root: RuleGroup;
+  watch_history?: "current_copy" | "any_copy";
 }
 
 // "match" rules create nothing; they are evaluated through the API on demand
