@@ -11,11 +11,7 @@ Rules determine which media becomes a reclaim candidate or receives an automated
 
 Use rule preview before saving or running a cleanup scan. Preview shows the items that match and the actual values used for each matching condition.
 
-Under **Conditions**, set **Watch history** to **Any copy** if the rule should
-include watches recorded before a file was re-added or a library was rebuilt.
-**Current copy** is the default. This setting applies to **Last watched**,
-**Days since watched**, **Never watched**, **Days since watched in this or earlier
-seasons**, and the season and series watch completion percentages and flags.
+Under **Conditions**, set **Watch history** to **Any copy** if the rule should include watches recorded before a file was re-added or a library was rebuilt. **Current copy** is the default. This setting applies to **Last watched**, **Days since watched**, **Never watched**, **Days since watched in this or earlier seasons**, and the season and series watch completion percentages and flags.
 
 Use the search box on **Rules** to find names or descriptions, ignoring case. Combine it with status, scope, and outcome filters to narrow the list. The count shows how many rules match; **Clear filters** resets the search and all filters. These controls only change the displayed list; **Export All** still exports every rule.
 
@@ -219,6 +215,8 @@ The rule editor only displays fields valid for the selected scope. The following
 | Media server user rating | All scopes | User rating reported by Plex, Jellyfin, or Emby |
 
 Size and disk-free conditions use an amount and unit selector in the editor. Rules continue to store integer byte values, using 1024-based KB, MB, GB, and TB conversions for compatibility with existing rules.
+
+**Hardlink count** reads the file's link count from local storage. Configure path mappings if Reclaimerr and the media server see different paths. For an episode, season, or series, the rule uses the highest count across all known files, including alternate episode versions. If any of those files is inaccessible, the count is unknown and the condition cannot match. Existing hardlink-based protections stay in place while their rule result is unknown. Automatic cleanup rechecks matching hardlink rules before dispatch.
 
 Arr file-added dates are populated during Radarr and Sonarr syncs. They remain empty when an item cannot be matched or an Arr service is not configured; the existing media-server added date is not replaced or backfilled.
 
