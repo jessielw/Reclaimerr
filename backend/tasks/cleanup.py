@@ -90,6 +90,7 @@ from backend.core.rule_engine import (
     CollectionSiblingRuleDataResolver,
     DiskStatsResolver,
     FavoritesRuleDataResolver,
+    HardlinkResolver,
     PlaybackHistoryResolver,
     PlaybackUserHistoryResolver,
     RankRuleDataResolver,
@@ -1498,10 +1499,12 @@ async def collect_rule_preview_matches_with_metadata(
             "Using stale favorites snapshot during rule preview due to refresh error: "
             f"{favorites_error}"
         )
+    _path_mappings = await _load_path_mappings()
     DiskStatsResolver(
         arr_entries=await _load_arr_disk_space(),
-        path_mappings=await _load_path_mappings(),
+        path_mappings=_path_mappings,
     ).activate()
+    HardlinkResolver(path_mappings=_path_mappings).activate()
     sonarr_series_snapshot = _SonarrSeriesSnapshot()
     await _refresh_arr_tags_for_rules(
         list(rules),
@@ -6492,10 +6495,12 @@ async def _scan_with_db_impl(
 
         # refresh arr data from Radarr/Sonarr for any labels/fields referenced in active rules
         # (fetches full item lists + tag catalog per client, then resolves item tag IDs -> labels)
+        _path_mappings = await _load_path_mappings()
         DiskStatsResolver(
             arr_entries=await _load_arr_disk_space(),
-            path_mappings=await _load_path_mappings(),
+            path_mappings=_path_mappings,
         ).activate()
+        HardlinkResolver(path_mappings=_path_mappings).activate()
         sonarr_series_snapshot = _SonarrSeriesSnapshot()
         await _refresh_arr_tags_for_rules(
             list(rules),

@@ -352,6 +352,13 @@
       defaultOperator: "greater_than",
     },
     {
+      value: "media.hardlink_count",
+      label: "Hardlink count",
+      kind: "number",
+      operators: numericOperators,
+      defaultOperator: "greater_than_or_equal",
+    },
+    {
       value: "media.year",
       label: "Year",
       kind: "number",
@@ -1401,6 +1408,7 @@
       "media.file_name",
       "media.path",
       "media.size",
+      "media.hardlink_count",
       "media.year",
       "media_server.collections",
       "media_server.user_rating",
@@ -1486,6 +1494,7 @@
       "media.file_name",
       "media.path",
       "media.size",
+      "media.hardlink_count",
       "media.year",
       "media_server.collections",
       "media_server.user_rating",
@@ -1567,6 +1576,7 @@
       "media.file_name",
       "media.path",
       "media.size",
+      "media.hardlink_count",
       "media.year",
       "media_server.collections",
       "media_server.user_rating",
@@ -1665,6 +1675,7 @@
       "media.file_name",
       "media.path",
       "media.size",
+      "media.hardlink_count",
       "media.year",
       "media_server.collections",
       "media_server.user_rating",
@@ -1931,6 +1942,7 @@
     "letterboxd.vote_count": { min: 0, max: null, step: "1" },
     "anilist.popularity": { min: 0, max: null, step: "1" },
     "anilist.favourites": { min: 0, max: null, step: "1" },
+    "media.hardlink_count": { min: 1, max: null, step: "1" },
   };
   // The two fields where following the provider's own site gives a wrong value.
   const RESCALED_FIELD_HINTS: Record<string, string> = {
