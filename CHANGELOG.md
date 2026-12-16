@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Cleanup rules can use **Watch history → Any copy** to count watches recorded before a file was re-added or a library was rebuilt. **Current copy** remains the default. (#591)
+- Add media.hardlink_count condition (@rinseaid)
 
 ## [0.6.28] - 2026-12-15
 
