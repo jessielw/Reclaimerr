@@ -11,11 +11,7 @@ Rules determine which media becomes a reclaim candidate or receives an automated
 
 Use rule preview before saving or running a cleanup scan. Preview shows the items that match and the actual values used for each matching condition.
 
-Under **Conditions**, set **Watch history** to **Any copy** if the rule should
-include watches recorded before a file was re-added or a library was rebuilt.
-**Current copy** is the default. This setting applies to **Last watched**,
-**Days since watched**, **Never watched**, **Days since watched in this or earlier
-seasons**, and the season and series watch completion percentages and flags.
+Under **Conditions**, set **Watch history** to **Any copy** if the rule should include watches recorded before a file was re-added or a library was rebuilt. **Current copy** is the default. This setting applies to **Last watched**, **Days since watched**, **Never watched**, **Days since watched in this or earlier seasons**, and the season and series watch completion percentages and flags.
 
 Use the search box on **Rules** to find names or descriptions, ignoring case. Combine it with status, scope, and outcome filters to narrow the list. The count shows how many rules match; **Clear filters** resets the search and all filters. These controls only change the displayed list; **Export All** still exports every rule.
 
