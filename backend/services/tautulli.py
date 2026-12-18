@@ -15,7 +15,11 @@ from tenacity import (
 )
 
 from backend.core.utils.misc import as_int
-from backend.core.utils.request import format_http_failure, should_retry_on_status
+from backend.core.utils.request import (
+    format_http_failure,
+    service_session,
+    should_retry_on_status,
+)
 from backend.models.services.health import HealthResult
 
 
@@ -61,7 +65,7 @@ class TautulliClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-        self.session = niquests.AsyncSession()
+        self.session = service_session()
 
     @retry(
         stop=stop_after_attempt(4),
@@ -258,7 +262,7 @@ class TautulliClient:
     @staticmethod
     async def test_service(url: str, api_key: str) -> bool:
         """Test Tautulli service connection without full initialization."""
-        async with niquests.AsyncSession() as session:
+        async with service_session() as session:
             response = await session.get(
                 f"{url.rstrip('/')}/api/v2",
                 params={"apikey": api_key, "cmd": "status"},

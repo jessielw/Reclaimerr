@@ -17,7 +17,11 @@ from tenacity import (
 
 from backend.core.operation_diagnostics import observe_step
 from backend.core.utils.misc import as_int
-from backend.core.utils.request import format_http_failure, should_retry_on_status
+from backend.core.utils.request import (
+    format_http_failure,
+    service_session,
+    should_retry_on_status,
+)
 from backend.enums import Service
 from backend.models.media import ArrQualityProfile, ArrTag
 from backend.models.services.health import HealthResult
@@ -148,7 +152,7 @@ class SonarrClient:
         self.timeout = timeout
         self._legacy_order: bool | None = None
 
-        self.session = niquests.AsyncSession()
+        self.session = service_session()
         self.session.headers.update(
             {
                 "X-Api-Key": self.api_key,
@@ -1136,7 +1140,7 @@ class SonarrClient:
     @staticmethod
     async def test_service(url: str, api_key: str) -> bool:
         """Test Sonarr service connection without full initialization."""
-        async with niquests.AsyncSession() as session:
+        async with service_session() as session:
             response = await session.get(
                 f"{url.rstrip('/')}/api/v3/health",
                 headers={"X-Api-Key": api_key},

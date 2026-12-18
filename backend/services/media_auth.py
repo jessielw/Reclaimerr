@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.encryption import fer_decrypt, fer_encrypt
 from backend.core.logger import LOG
+from backend.core.utils.request import service_session
 from backend.database.models import (
     GeneralSettings,
     MediaUserIdentity,
@@ -433,7 +434,7 @@ async def authenticate_emby_family_credentials(
         "authorization": _media_browser_auth_header(),
     }
     base_url = provider.base_url.rstrip("/")
-    async with niquests.AsyncSession() as session:
+    async with service_session() as session:
         try:
             response = await session.post(
                 f"{base_url}/Users/AuthenticateByName",
@@ -677,14 +678,16 @@ async def authenticate_plex_token(
             raise MediaAuthProviderError("Plex owner user response was incomplete")
 
         try:
-            identity_response = await session.get(
-                f"{base_url}/identity",
-                headers={
-                    "accept": "application/json",
-                    "X-Plex-Token": server_api_key,
-                },
-                timeout=30,
-            )
+            # the server, unlike plex.tv, follows SERVICE_TLS_VERIFY
+            async with service_session() as server_session:
+                identity_response = await server_session.get(
+                    f"{base_url}/identity",
+                    headers={
+                        "accept": "application/json",
+                        "X-Plex-Token": server_api_key,
+                    },
+                    timeout=30,
+                )
             identity_response.raise_for_status()
         except Exception as exc:
             raise MediaAuthProviderError(

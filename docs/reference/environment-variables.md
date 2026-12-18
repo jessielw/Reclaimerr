@@ -17,6 +17,7 @@ This page is the reference for environment variables read by Reclaimerr, its Doc
 | `CORS_ORIGINS` | `*` | Comma-separated browser origins allowed by the API. Restrict this for deployments with a separate UI origin. |
 | `PROXY_TRUSTED_HOSTS` | `127.0.0.1,::1` | Proxy IPs/CIDRs allowed to supply `X-Forwarded-*` headers. This controls client IP and scheme handling. |
 | `COOKIE_SECURE` | `false` | Marks authentication cookies `Secure`; enable when serving over HTTPS. |
+| `SERVICE_TLS_VERIFY` | `true` | Verifies TLS certificates of configured services. Set `false` to accept self-signed certificates on a trusted network; public endpoints stay verified and redirects to other origins are refused. `REQUESTS_CA_BUNDLE` takes precedence when set. |
 | `AUTH_FORCE_LOCAL_LOGIN` | `false` | Temporary recovery override that enables local login regardless of saved login method settings. It does not bypass trusted-proxy checks. Remove after recovery. |
 | `FORWARD_AUTH_ENABLED` | `false` | Enables login using a username asserted by a trusted reverse proxy. Requires `FORWARD_AUTH_TRUSTED_PROXIES`. |
 | `FORWARD_AUTH_USER_HEADER` | `Remote-User` | HTTP header containing the proxy-authenticated username. |

@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.logger import LOG
+from backend.core.utils.request import service_session
 from backend.database.models import MediaUserIdentity, ServiceConfig, User
 from backend.enums import PageAccess, Permission, Service, UserRole
 from backend.models.media_user_import import (
@@ -159,9 +160,10 @@ async def discover_import_users(
     """Strict discovery: transport failures must never look like an empty directory."""
     token = _decrypt_api_key(api_key)
     try:
-        async with niquests.AsyncSession() as http:
+        # media server calls follow SERVICE_TLS_VERIFY; plex.tv stays verified
+        async with niquests.AsyncSession() as http, service_session() as server_http:
             if provider.service_type is not Service.PLEX:
-                response = await http.get(
+                response = await server_http.get(
                     f"{provider.base_url.rstrip('/')}/Users",
                     headers={
                         "accept": "application/json",
@@ -179,7 +181,7 @@ async def discover_import_users(
                 sources = [_source(provider, user) for user in payload]
             else:
                 headers = {"accept": "application/json", "X-Plex-Token": token}
-                identity_response = await http.get(
+                identity_response = await server_http.get(
                     f"{provider.base_url.rstrip('/')}/identity",
                     headers=headers,
                     timeout=30,
