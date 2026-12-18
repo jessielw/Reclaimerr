@@ -168,6 +168,17 @@ class Settings(BaseSettings):
         description="Set to True when serving behind HTTPS to mark auth cookies as Secure.",
     )
 
+    # TLS verification for user-configured services
+    service_tls_verify: bool = Field(
+        default=True,
+        description=(
+            "Verify TLS certificates when connecting to configured services (media "
+            "servers, Radarr, Sonarr, Seerr, Tautulli, Tracearr, Scryer). Set to "
+            "false to accept self-signed or otherwise untrusted certificates. "
+            "Public endpoints such as TMDB and plex.tv are always verified."
+        ),
+    )
+
     # TMDB API configuration
     tmdb_api_key: str | None = Field(
         default=None,

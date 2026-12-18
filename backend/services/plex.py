@@ -29,7 +29,11 @@ from backend.core.tmdb import AsyncTMDBClient
 from backend.core.utils.filesystem import normalize_fpath
 from backend.core.utils.language import normalize_language, normalize_languages
 from backend.core.utils.misc import as_float, as_int, normalize_name_list
-from backend.core.utils.request import format_http_failure, should_retry_on_status
+from backend.core.utils.request import (
+    format_http_failure,
+    service_session,
+    should_retry_on_status,
+)
 from backend.core.utils.resolution import guesstimate_resolution
 from backend.enums import LeavingSoonCollectionSort, MediaType, Service
 from backend.models.live_playback import PlaybackSnapshot
@@ -197,7 +201,7 @@ class PlexService:
         self._anidb_mappings_expires_at: datetime | None = None
         self._external_id_resolution_cache: dict[tuple[MediaType, str, str], int] = {}
 
-        self.session = niquests.AsyncSession(timeout=300)
+        self.session = service_session(timeout=300)
         self.session.headers.update(
             {
                 "X-Plex-Token": self.token,
@@ -3267,7 +3271,7 @@ class PlexService:
     @staticmethod
     async def test_service(url: str, api_key: str) -> bool:
         """Test Plex service connection without full initialization."""
-        async with niquests.AsyncSession() as session:
+        async with service_session() as session:
             response = await session.get(
                 f"{url.rstrip('/')}/identity",
                 headers={"X-Plex-Token": api_key, "Accept": "application/json"},

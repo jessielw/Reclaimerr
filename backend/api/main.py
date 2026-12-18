@@ -126,6 +126,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     "this variable once the matching user exists."
                 )
 
+        if not settings.service_tls_verify:
+            LOG.warning(
+                "SERVICE_TLS_VERIFY is false: TLS certificates of configured services "
+                "are not verified. Use only on a network you trust."
+            )
+
         # init db
         await init_db()
 

@@ -6,6 +6,8 @@ from typing import Any
 import niquests
 from tenacity import RetryError
 
+from backend.core.settings import settings
+
 RETRY_CODES = (429, 503, 502, 504)
 
 DEFAULT_ERROR_BODY_MAX_CHARS = 1200
@@ -20,6 +22,17 @@ _QUERY_SECRET_RE = re.compile(rf"(?i)\b({_SECRET_KEY_PATTERN}=)([^&\s]+)")
 _KV_SECRET_RE = re.compile(
     rf"(?i)([\"']?{_SECRET_KEY_PATTERN}[\"']?\s*[:=]\s*)([\"']?)([^\"',}}\s&]+)([\"']?)"
 )
+
+
+def service_session(**kwargs: Any) -> niquests.AsyncSession:
+    """HTTP session for a user-configured service, honouring SERVICE_TLS_VERIFY.
+
+    Only for traffic to the user's own servers: public endpoints (TMDB, plex.tv,
+    update checks) keep normal certificate checks.
+    """
+    if not settings.service_tls_verify:
+        kwargs["verify"] = False
+    return niquests.AsyncSession(**kwargs)
 
 
 def should_retry_on_status(exception: BaseException) -> bool:
