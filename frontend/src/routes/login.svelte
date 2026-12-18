@@ -1,11 +1,11 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { get } from "svelte/store";
+  import { auth } from "$lib/stores/auth";
   import {
-    auth,
     isSsoAutoLoginSuppressed,
     setSsoAutoLoginSuppressed,
-  } from "$lib/stores/auth";
+  } from "$lib/utils/sso-auto-login";
   import type {
     LoginMethodsResponse,
     MediaAuthProvider,

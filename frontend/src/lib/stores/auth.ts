@@ -2,28 +2,7 @@ import { writable } from "svelte/store";
 import type { UserProfile } from "$lib/types/shared";
 import type { AuthState } from "$lib/types/auth";
 import { setDateFormat } from "$lib/stores/date-format";
-
-// With AUTH_SSO_AUTO_LOGIN on, the login page would send someone who just signed
-// out straight back through the identity provider, which still has a session and
-// signs them in again. Remember the sign-out for this tab until the next sign-in.
-const SSO_AUTO_LOGIN_SUPPRESS_KEY = "reclaimerr-sso-auto-login-suppressed";
-
-export const setSsoAutoLoginSuppressed = (suppressed: boolean) => {
-  try {
-    if (suppressed) sessionStorage.setItem(SSO_AUTO_LOGIN_SUPPRESS_KEY, "1");
-    else sessionStorage.removeItem(SSO_AUTO_LOGIN_SUPPRESS_KEY);
-  } catch {
-    // storage can be unavailable (privacy modes); auto-login just stays on
-  }
-};
-
-export const isSsoAutoLoginSuppressed = (): boolean => {
-  try {
-    return sessionStorage.getItem(SSO_AUTO_LOGIN_SUPPRESS_KEY) === "1";
-  } catch {
-    return false;
-  }
-};
+import { setSsoAutoLoginSuppressed } from "$lib/utils/sso-auto-login";
 
 function createAuthStore() {
   const { subscribe, set, update } = writable<AuthState>({

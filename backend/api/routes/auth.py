@@ -600,8 +600,30 @@ async def oidc_start(
     return_to: str | None = Query(default=None),
     mode: PlexAuthFlowMode = Query(default="redirect"),
     db: AsyncSession = Depends(get_db),
-) -> RedirectResponse:
+) -> Response:
+    # A disallowed method stays a plain 403, like the other sign-in routes.
     await require_login_method(db, "sso")
+    try:
+        return await _start_oidc(request, return_to, mode, db)
+    except HTTPException as exc:
+        if mode != "redirect":
+            raise
+        # A redirect flow owns the whole tab: send it back to the login form with
+        # the error, as callback failures do, instead of leaving it on raw JSON.
+        redirect_target = _resolve_post_auth_redirect(
+            return_to,
+            application_url=await _get_application_url(db),
+            request_origin=_request_origin(request),
+        )
+        return _auth_flow_response(mode, str(exc.detail), redirect_to=redirect_target)
+
+
+async def _start_oidc(
+    request: Request,
+    return_to: str | None,
+    mode: PlexAuthFlowMode,
+    db: AsyncSession,
+) -> RedirectResponse:
     result = await db.execute(select(OIDCSettings))
     settings_row = result.scalars().first()
     if settings_row is None:

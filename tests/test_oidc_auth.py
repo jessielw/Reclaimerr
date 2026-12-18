@@ -19,6 +19,7 @@ import backend.api.routes.auth as auth_routes
 from backend.api.routes.settings.oidc import update_oidc_settings
 from backend.core.encryption import fer_encrypt
 from backend.core.oidc import (
+    OIDCError,
     OIDCProviderMetadata,
     create_oidc_client,
     extract_userinfo,
@@ -464,6 +465,87 @@ def test_oidc_start_stores_sanitized_return_to(monkeypatch) -> None:
         await engine.dispose()
 
     asyncio.run(run())
+
+
+async def _oidc_start_failure(
+    monkeypatch, failure: str, mode: str
+) -> auth_routes.Response:
+    """Run /oidc/start against a setup that fails before the provider redirect."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_maker = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+    try:
+        async with session_maker() as db_session:
+            if failure != "not_configured":
+                db_session.add(
+                    OIDCSettings(
+                        enabled=True,
+                        issuer_url="https://auth.example.com",
+                        client_id="reclaimerr",
+                        client_secret=fer_encrypt("secret"),
+                        allow_sso_login=failure != "sso_disallowed",
+                    )
+                )
+                await db_session.commit()
+
+            class UnavailableOIDCClient:
+                async def authorize_redirect(self, request: Request, callback_uri: str):
+                    raise OIDCError("discovery failed")
+
+            monkeypatch.setattr(
+                auth_routes,
+                "_create_configured_oidc_client",
+                lambda _settings_row: UnavailableOIDCClient(),
+            )
+            request = _make_oidc_start_request()
+            request.scope["session"] = {}
+            return await auth_routes.oidc_start(
+                request=request,
+                return_to="/#/auth/complete",
+                mode=mode,
+                db=db_session,
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("provider_down", "OIDC provider unavailable"),
+        ("not_configured", "OIDC login is not configured"),
+    ],
+)
+def test_oidc_start_redirect_failure_returns_to_login_form(
+    monkeypatch, failure: str, message: str
+) -> None:
+    response = asyncio.run(_oidc_start_failure(monkeypatch, failure, "redirect"))
+
+    assert response.status_code == 302
+    location = urlsplit(response.headers["location"])
+    # auth-complete reads auth_error and hands it to the login form
+    assert location.fragment == "/auth/complete"
+    assert parse_qs(location.query)["auth_error"] == [message]
+
+
+@pytest.mark.parametrize(
+    ("failure", "mode", "status_code"),
+    [
+        ("provider_down", "popup", 503),
+        # the login-method policy gate stays a plain 403 in every mode
+        ("sso_disallowed", "redirect", 403),
+    ],
+)
+def test_oidc_start_failures_that_still_raise(
+    monkeypatch, failure: str, mode: str, status_code: int
+) -> None:
+    with pytest.raises(auth_routes.HTTPException) as exc:
+        asyncio.run(_oidc_start_failure(monkeypatch, failure, mode))
+
+    assert exc.value.status_code == status_code
 
 
 def test_oidc_start_uses_absolute_return_to_origin_for_callback(monkeypatch) -> None:
