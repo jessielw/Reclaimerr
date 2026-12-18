@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import niquests
 from tenacity import RetryError
 
+from backend.core.logger import LOG
 from backend.core.settings import settings
 
 RETRY_CODES = (429, 503, 502, 504)
@@ -24,14 +27,61 @@ _KV_SECRET_RE = re.compile(
 )
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def service_tls_unverified() -> bool:
+    """Whether requests to configured services skip TLS certificate checks.
+
+    SERVICE_TLS_VERIFY=false asks for it, but a custom CA bundle
+    (REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE) takes precedence, as documented.
+    """
+    if settings.service_tls_verify:
+        return False
+    return not (
+        os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    )
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    return (
+        scheme,
+        (parts.hostname or "").lower(),
+        parts.port or _DEFAULT_PORTS.get(scheme),
+    )
+
+
+class _UnverifiedServiceSession(niquests.AsyncSession):
+    """TLS verification off, and never carried to another origin.
+
+    niquests keeps ``verify=False`` across redirects, so a redirect to another
+    host would go unverified too. Cross-origin redirects are not followed: the
+    caller gets the redirect response itself.
+    """
+
+    def get_redirect_target(self, resp: Any) -> str | None:
+        target = super().get_redirect_target(resp)
+        if target is None or not resp.url:
+            return target
+        if _origin(urljoin(resp.url, target)) == _origin(resp.url):
+            return target
+        LOG.warning(
+            f"Not following redirect from {_origin(resp.url)[1]} to another "
+            "origin because SERVICE_TLS_VERIFY is false"
+        )
+        return None
+
+
 def service_session(**kwargs: Any) -> niquests.AsyncSession:
     """HTTP session for a user-configured service, honouring SERVICE_TLS_VERIFY.
 
     Only for traffic to the user's own servers: public endpoints (TMDB, plex.tv,
     update checks) keep normal certificate checks.
     """
-    if not settings.service_tls_verify:
-        kwargs["verify"] = False
+    if service_tls_unverified():
+        return _UnverifiedServiceSession(verify=False, **kwargs)
     return niquests.AsyncSession(**kwargs)
 
 

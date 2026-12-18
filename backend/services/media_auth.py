@@ -16,7 +16,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.encryption import fer_decrypt, fer_encrypt
 from backend.core.logger import LOG
-from backend.core.settings import settings
 from backend.core.utils.request import service_session
 from backend.database.models import (
     GeneralSettings,
@@ -679,15 +678,16 @@ async def authenticate_plex_token(
             raise MediaAuthProviderError("Plex owner user response was incomplete")
 
         try:
-            identity_response = await session.get(
-                f"{base_url}/identity",
-                headers={
-                    "accept": "application/json",
-                    "X-Plex-Token": server_api_key,
-                },
-                timeout=30,
-                verify=settings.service_tls_verify,
-            )
+            # the server, unlike plex.tv, follows SERVICE_TLS_VERIFY
+            async with service_session() as server_session:
+                identity_response = await server_session.get(
+                    f"{base_url}/identity",
+                    headers={
+                        "accept": "application/json",
+                        "X-Plex-Token": server_api_key,
+                    },
+                    timeout=30,
+                )
             identity_response.raise_for_status()
         except Exception as exc:
             raise MediaAuthProviderError(
