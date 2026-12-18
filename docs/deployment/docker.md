@@ -35,6 +35,8 @@ PROXY_TRUSTED_HOSTS=127.0.0.1,::1
 # SERVICE_TLS_VERIFY=false
 # Emergency local-login recovery; remove after restoring access
 # AUTH_FORCE_LOCAL_LOGIN=true
+# Skip the login page and sign in with SSO
+# AUTH_SSO_AUTO_LOGIN=true
 # Optional trusted-header SSO (use the direct reverse-proxy IP/CIDR)
 # FORWARD_AUTH_ENABLED=true
 # FORWARD_AUTH_USER_HEADER=Remote-User
