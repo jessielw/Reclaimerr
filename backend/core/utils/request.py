@@ -3,12 +3,11 @@ from __future__ import annotations
 import os
 import re
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import niquests
 from tenacity import RetryError
 
-from backend.core.logger import LOG
 from backend.core.settings import settings
 
 RETRY_CODES = (429, 503, 502, 504)
@@ -53,25 +52,28 @@ def _origin(url: str) -> tuple[str, str, int | None]:
     )
 
 
+class CrossOriginRedirectError(niquests.exceptions.RequestException):
+    """A configured service redirected to another origin while TLS checks are off."""
+
+
 class _UnverifiedServiceSession(niquests.AsyncSession):
     """TLS verification off, and never carried to another origin.
 
     niquests keeps ``verify=False`` across redirects, so a redirect to another
-    host would go unverified too. Cross-origin redirects are not followed: the
-    caller gets the redirect response itself.
+    host would go unverified too. A cross-origin redirect raises instead: handing
+    back the 3xx would pass ``raise_for_status()`` and look like success.
     """
 
-    def get_redirect_target(self, resp: Any) -> str | None:
-        target = super().get_redirect_target(resp)
-        if target is None or not resp.url:
-            return target
-        if _origin(urljoin(resp.url, target)) == _origin(resp.url):
-            return target
-        LOG.warning(
-            f"Not following redirect from {_origin(resp.url)[1]} to another "
-            "origin because SERVICE_TLS_VERIFY is false"
-        )
-        return None
+    def rebuild_method(self, prepared_request: Any, response: Any) -> None:
+        # niquests calls this once per hop, after releasing the connection and
+        # resolving the Location header to an absolute URL.
+        if _origin(prepared_request.url or "") != _origin(response.url or ""):
+            raise CrossOriginRedirectError(
+                f"Refused a redirect from {_origin(response.url or '')[1]} to "
+                "another origin because SERVICE_TLS_VERIFY is false. Use the "
+                "service's final URL."
+            )
+        super().rebuild_method(prepared_request, response)
 
 
 def service_session(**kwargs: Any) -> niquests.AsyncSession:

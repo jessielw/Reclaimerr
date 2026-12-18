@@ -9,13 +9,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import niquests
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from test_candidate_delete_failure_diagnostics import (
+    FakeSonarr,
+    _make_session,
+    _patch_services,
+    _seed_live_series_candidate,
+)
 
 from backend.core.settings import settings
-from backend.core.utils.request import service_session, service_tls_unverified
+from backend.core.utils.request import (
+    CrossOriginRedirectError,
+    service_session,
+    service_tls_unverified,
+)
 from backend.database import Base
-from backend.database.models import ServiceConfig
+from backend.database.models import ReclaimCandidate, Series, ServiceConfig
 from backend.enums import Service
 from backend.services import media_user_import
+from backend.services.emby import EmbyService
+from backend.services.jellyfin import JellyfinService
 from backend.services.media_auth import (
     PLEX_TV_USER_URL,
     PLEX_TV_USERS_URL,
@@ -24,6 +36,7 @@ from backend.services.media_auth import (
 )
 from backend.services.plex import PlexService
 from backend.services.radarr import RadarrClient
+from backend.tasks import cleanup
 
 PLEX_SERVER = "https://plex.lan:32400"
 CA_BUNDLE_VARS = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
@@ -115,7 +128,7 @@ def test_plex_client_keeps_plex_tv_verified_when_service_tls_is_off(monkeypatch)
     assert (f"{PLEX_SERVER}/identity", False) in calls
 
 
-# 2. no unverified redirect to another origin -------------------------------
+# 2. a cross-origin redirect fails loudly -----------------------------------
 
 
 @contextmanager
@@ -125,14 +138,16 @@ def _http_server(
     hits: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            hits.append(self.path)
+        def _respond(self):
+            hits.append(f"{self.command} {self.path}")
             status, location = route(self.path)
             self.send_response(status)
             if location:
                 self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        do_GET = do_DELETE = _respond
 
         def log_message(self, *_args):
             pass
@@ -148,43 +163,93 @@ def _http_server(
 
 @contextmanager
 def _redirecting_service() -> Iterator[tuple[str, list[str]]]:
-    """A service whose /cross redirects to another origin and /same to /final."""
+    """A service that redirects /same to /final and everything else, deletes
+    included, to another origin (the same host on another port)."""
     with _http_server(lambda _path: (200, None)) as (other, other_hits):
 
         def route(path: str) -> tuple[int, str | None]:
-            if path == "/cross":
-                return 302, f"{other}/elsewhere"
             if path == "/same":
                 return 302, "/final"
-            return 200, None
+            if path == "/final":
+                return 200, None
+            return 302, f"{other}/elsewhere"
 
         with _http_server(route) as (service, _hits):
             yield service, other_hits
 
 
-def _get(*urls: str) -> list[niquests.Response]:
+def _get(url: str) -> niquests.Response:
     async def run():
         async with service_session() as session:
-            return [await session.get(url, timeout=5) for url in urls]
+            return await session.get(url, timeout=5)
 
     return asyncio.run(run())
 
 
-def test_unverified_session_does_not_follow_cross_origin_redirects(monkeypatch):
+def test_unverified_session_refuses_cross_origin_redirects(monkeypatch):
     _set_verify(monkeypatch, False)
     with _redirecting_service() as (service, other_hits):
-        cross, same = _get(f"{service}/cross", f"{service}/same")
+        with pytest.raises(CrossOriginRedirectError, match="another origin"):
+            _get(f"{service}/cross")
+        same = _get(f"{service}/same")
 
-    assert cross.status_code == 302 and other_hits == []
+    assert other_hits == []
     assert same.status_code == 200 and same.url == f"{service}/final"
 
 
 def test_verified_session_still_follows_cross_origin_redirects(monkeypatch):
     _set_verify(monkeypatch, True)
     with _redirecting_service() as (service, other_hits):
-        (cross,) = _get(f"{service}/cross")
+        cross = _get(f"{service}/cross")
 
-    assert cross.status_code == 200 and other_hits == ["/elsewhere"]
+    assert cross.status_code == 200 and other_hits == ["GET /elsewhere"]
+
+
+@pytest.mark.parametrize("client_class", [PlexService, JellyfinService, EmbyService])
+def test_media_server_delete_fails_when_redirect_is_blocked(client_class, monkeypatch):
+    _set_verify(monkeypatch, False)
+    with _redirecting_service() as (service, other_hits):
+        client = client_class("token", service)
+        with pytest.raises(ValueError, match="another origin"):
+            asyncio.run(client.delete_item("77"))
+
+    assert other_hits == []
+
+
+def test_cleanup_keeps_candidate_when_media_server_redirect_is_blocked(monkeypatch):
+    _set_verify(monkeypatch, False)
+
+    async def run(service: str) -> None:
+        engine, session_maker = await _make_session(monkeypatch)
+        try:
+            async with session_maker() as db:
+                candidate_id = await _seed_live_series_candidate(
+                    db, sonarr_series_id=None, plex_item_id="77"
+                )
+            _patch_services(
+                monkeypatch,
+                sonarr=FakeSonarr(),
+                main_media_server=PlexService("token", service),
+            )
+
+            deleted, failed = await cleanup.delete_specific_candidates(
+                [candidate_id], approved_by="tester"
+            )
+
+            assert (deleted, failed) == (0, 1)
+            async with session_maker() as db:
+                candidate = await db.get(ReclaimCandidate, candidate_id)
+                assert candidate is not None
+                assert "another origin" in (candidate.last_delete_error or "")
+                series = await db.get(Series, candidate.series_id)
+                assert series is not None and series.removed_at is None
+        finally:
+            await engine.dispose()
+
+    with _redirecting_service() as (service, other_hits):
+        asyncio.run(run(service))
+
+    assert other_hits == []
 
 
 # 3. a custom CA bundle takes precedence ------------------------------------
@@ -218,7 +283,9 @@ def _plex_media_login_requests(monkeypatch) -> list[tuple[str, object]]:
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
-        sessions = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+        sessions = async_sessionmaker(
+            engine, expire_on_commit=False, class_=AsyncSession
+        )
         async with sessions() as db:
             config = ServiceConfig(
                 service_type=Service.PLEX,
