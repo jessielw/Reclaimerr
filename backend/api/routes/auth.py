@@ -651,6 +651,10 @@ async def _start_oidc(
     )
     try:
         client = _create_configured_oidc_client(settings_row)
+        # Fetch discovery here so a provider that is down or answering errors
+        # becomes an OIDCExchangeError rather than a raw Authlib/httpx error;
+        # authorize_redirect reuses the cached metadata.
+        await load_provider_metadata(client, issuer_url=settings_row.issuer_url)
         auth_redirect: RedirectResponse = await client.authorize_redirect(
             request, callback_uri
         )
