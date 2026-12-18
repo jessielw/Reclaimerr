@@ -158,9 +158,7 @@ A trusted proxy that rejects requests before they reach Reclaimerr still needs i
 
 ### SSO Auto-Login
 
-Set `AUTH_SSO_AUTO_LOGIN=true` to skip the login page: signed-out visitors are sent straight to the configured OIDC provider and land in the app when it signs them in. It only takes effect while SSO is configured and allowed under **Login Methods**, and `AUTH_FORCE_LOCAL_LOGIN` turns it off so recovery always reaches the login form.
-
-The login page is still shown, for the rest of that browser tab, after you sign out (otherwise the provider would sign you straight back in) and after a failed SSO sign-in. To reach it on purpose, for example to sign in with a local account, open `/?auto_login=0`.
+`AUTH_SSO_AUTO_LOGIN=true` skips the login page and signs in with SSO when it is configured and allowed. The login page still appears after signing out, after a failed SSO sign-in, and at `/?auto_login=0`. `AUTH_FORCE_LOCAL_LOGIN` disables it.
 
 ## Import Users from a Media Server
 

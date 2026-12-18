@@ -33,7 +33,7 @@ UMASK=022
 PROXY_TRUSTED_HOSTS=127.0.0.1,::1
 # Emergency local-login recovery; remove after restoring access
 # AUTH_FORCE_LOCAL_LOGIN=true
-# Skip the login page and go straight to the configured OIDC provider
+# Skip the login page and sign in with SSO
 # AUTH_SSO_AUTO_LOGIN=true
 # Optional trusted-header SSO (use the direct reverse-proxy IP/CIDR)
 # FORWARD_AUTH_ENABLED=true
