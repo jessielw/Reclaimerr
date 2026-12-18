@@ -18,6 +18,7 @@ This page is the reference for environment variables read by Reclaimerr, its Doc
 | `PROXY_TRUSTED_HOSTS` | `127.0.0.1,::1` | Proxy IPs/CIDRs allowed to supply `X-Forwarded-*` headers. This controls client IP and scheme handling. |
 | `COOKIE_SECURE` | `false` | Marks authentication cookies `Secure`; enable when serving over HTTPS. |
 | `AUTH_FORCE_LOCAL_LOGIN` | `false` | Temporary recovery override that enables local login regardless of saved login method settings. It does not bypass trusted-proxy checks. Remove after recovery. |
+| `AUTH_SSO_AUTO_LOGIN` | `false` | Sends visitors straight to the configured OIDC provider instead of showing the login page. Only applies while SSO is configured and allowed; `AUTH_FORCE_LOCAL_LOGIN` turns it off. Open `/?auto_login=0` to reach the login page anyway. |
 | `FORWARD_AUTH_ENABLED` | `false` | Enables login using a username asserted by a trusted reverse proxy. Requires `FORWARD_AUTH_TRUSTED_PROXIES`. |
 | `FORWARD_AUTH_USER_HEADER` | `Remote-User` | HTTP header containing the proxy-authenticated username. |
 | `FORWARD_AUTH_TRUSTED_PROXIES` | empty | Comma-separated direct proxy IPs/CIDRs permitted to assert identity. Required when forward auth is enabled; `*` and all-address ranges are rejected. |

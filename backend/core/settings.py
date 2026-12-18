@@ -119,6 +119,15 @@ class Settings(BaseSettings):
         ),
     )
 
+    auth_sso_auto_login: bool = Field(
+        default=False,
+        description=(
+            "Send visitors straight to the configured SSO provider instead of "
+            "showing the login page. Only applies while SSO is configured and "
+            "allowed; AUTH_FORCE_LOCAL_LOGIN turns it off."
+        ),
+    )
+
     # trusted reverse-proxy authentication
     forward_auth_enabled: bool = Field(
         default=False,

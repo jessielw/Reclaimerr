@@ -24,13 +24,19 @@ async def get_login_methods(db: AsyncSession) -> LoginMethodsResponse:
             )
         )
     ).first()
+    sso_enabled = row is None or row.allow_sso_login
     return LoginMethodsResponse(
         local_enabled=settings.auth_force_local_login
         or row is None
         or row.allow_local_login,
         media_enabled=row is None or row.allow_media_login,
-        sso_enabled=row is None or row.allow_sso_login,
+        sso_enabled=sso_enabled,
         local_recovery_active=settings.auth_force_local_login,
+        # Recovery has to reach the login form, so it always wins over auto-login.
+        # Whether an SSO provider is actually configured is left to /oidc/status.
+        sso_auto_login=settings.auth_sso_auto_login
+        and sso_enabled
+        and not settings.auth_force_local_login,
     )
 
 

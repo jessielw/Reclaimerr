@@ -1,7 +1,11 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { get } from "svelte/store";
-  import { auth } from "$lib/stores/auth";
+  import {
+    auth,
+    isSsoAutoLoginSuppressed,
+    setSsoAutoLoginSuppressed,
+  } from "$lib/stores/auth";
   import type {
     LoginMethodsResponse,
     MediaAuthProvider,
@@ -62,6 +66,7 @@
   let ssoButtonLabel = $state("Sign In with SSO");
   let oidcLoading = $state(false);
   let oidcHovered = $state(false);
+  let ssoAutoRedirecting = $state(false);
 
   let mediaProviders = $state<MediaAuthProvider[]>([]);
   let mediaProviderId = $state("");
@@ -483,6 +488,19 @@
     startRedirectAuth("oidc", `/api/auth/oidc/start?${params.toString()}`);
   };
 
+  // AUTH_SSO_AUTO_LOGIN: there is no click to carry a user gesture, so a popup
+  // would be blocked. Go full-page, the way small screens already do, and replace
+  // this history entry so Back from the provider does not bounce straight here.
+  const startOidcAutoLogin = () => {
+    ssoAutoRedirecting = true;
+    oidcLoading = true;
+    const params = new URLSearchParams({
+      return_to: authCompleteUrl(),
+      mode: "redirect",
+    });
+    window.location.replace(`/api/auth/oidc/start?${params.toString()}`);
+  };
+
   const setLoginMethod = (method: LoginMethod) => {
     loginMethod = method;
     error = "";
@@ -540,6 +558,13 @@
       if (!visibleMethods.includes(loginMethod)) {
         loginMethod = visibleMethods[0] ?? "local";
       }
+      if (
+        methods.sso_auto_login &&
+        hasSsoMethod &&
+        !isSsoAutoLoginSuppressed()
+      ) {
+        startOidcAutoLogin();
+      }
     } catch {
       methodsLoadFailed = true;
     } finally {
@@ -574,9 +599,14 @@
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
       const authError = params.get("auth_error");
-      if (authError) {
-        error = authError;
+      // A failed SSO round trip, or an explicit ?auto_login=0, keeps this tab on
+      // the login page until someone signs in; otherwise auto-login could loop.
+      const autoLoginOff = params.get("auto_login") === "0";
+      if (authError || autoLoginOff) {
+        setSsoAutoLoginSuppressed(true);
+        if (authError) error = authError;
         params.delete("auth_error");
+        params.delete("auto_login");
         const nextQuery = params.toString();
         const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ""}${window.location.hash}`;
         window.history.replaceState({}, "", nextUrl);
@@ -696,6 +726,10 @@
         {#if methodsLoading}
           <p role="status" class="text-center text-sm text-muted-foreground">
             Loading login methods...
+          </p>
+        {:else if ssoAutoRedirecting}
+          <p role="status" class="text-center text-sm text-muted-foreground">
+            Redirecting to {ssoTabLabel}...
           </p>
         {:else if methodsLoadFailed}
           <div class="space-y-3 text-center">
