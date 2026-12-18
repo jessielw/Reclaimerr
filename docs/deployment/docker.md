@@ -31,7 +31,7 @@ API_PORT=8000
 TZ=America/New_York
 UMASK=022
 PROXY_TRUSTED_HOSTS=127.0.0.1,::1
-# Accept self-signed certificates on configured services (trusted networks only)
+# Accept self-signed service certificates (trusted networks only)
 # SERVICE_TLS_VERIFY=false
 # Emergency local-login recovery; remove after restoring access
 # AUTH_FORCE_LOCAL_LOGIN=true
