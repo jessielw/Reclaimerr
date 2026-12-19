@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- AUTH_SSO_AUTO_LOGIN to skip the login page for OIDC (@voc0der).
+- SERVICE_TLS_VERIFY to accept untrusted service certificates (@voc0der).
+
 ### Fixed
 
 - Season cleanup now uses the removed Sonarr copy's file sizes in History and **Cleanup Files Removed** notifications when another copy remains. Batch notifications include the sizes of all distinct Sonarr copies removed in the same run.
