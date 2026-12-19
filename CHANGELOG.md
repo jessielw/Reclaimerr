@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Season cleanup now uses the removed Sonarr copy's file sizes in History and **Cleanup Files Removed** notifications when another copy remains. Batch notifications include the sizes of all distinct Sonarr copies removed in the same run.
+
 ## [0.6.30] - 2026-12-16
 
 ### Added

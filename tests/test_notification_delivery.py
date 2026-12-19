@@ -13,7 +13,7 @@ from backend.database.models import (
     Series,
     User,
 )
-from backend.enums import MediaType, NotificationType, UserRole
+from backend.enums import MediaType, NotificationType, Service, UserRole
 from backend.models.lifecycle_events import CandidateFileEvent
 from backend.services import notifications
 
@@ -188,6 +188,34 @@ async def test_cleanup_removal_alert_lists_completed_files_once(
     assert "/media" not in alert["message"]
     assert alert["event"]["context"]["removed_count"] == 4
     assert alert["event"]["context"]["total_reclaimed_bytes"] == 3 * 1024**3
+
+
+@pytest.mark.anyio
+async def test_cleanup_removal_sums_distinct_sonarr_copies(
+    sent: list[dict[str, Any]],
+) -> None:
+    async with notifications.batch_cleanup_removal_notifications():
+        for config_id, size_gb in [(1, 2), (1, 2), (2, 3)]:
+            notifications.record_cleanup_file_removal(
+                CandidateFileEvent(
+                    action="deleted",
+                    media_type=MediaType.SERIES,
+                    title="Show",
+                    tmdb_id=10,
+                    candidate_id=1,
+                    season_number=3,
+                    service_type=Service.SONARR,
+                    service_config_id=config_id,
+                ),
+                reclaimed_bytes=size_gb * 1024**3,
+            )
+
+    assert len(sent) == 1
+    alert = sent[0]
+    assert "**5.0 GB** estimated reclaimed" in alert["message"]
+    assert "**Show** · Season 3 · **5.0 GB**" in alert["message"]
+    assert alert["event"]["context"]["removed_count"] == 2
+    assert alert["event"]["context"]["total_reclaimed_bytes"] == 5 * 1024**3
 
 
 def test_discord_webhook_deduplication_preserves_thread_targets() -> None:
