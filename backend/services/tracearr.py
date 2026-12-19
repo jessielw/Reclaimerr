@@ -17,7 +17,11 @@ from tenacity import (
     wait_exponential,
 )
 
-from backend.core.utils.request import format_http_failure, should_retry_on_status
+from backend.core.utils.request import (
+    format_http_failure,
+    service_session,
+    should_retry_on_status,
+)
 from backend.models.services.health import HealthResult
 
 TRACEARR_API_PREFIX = "/api/v2/public"
@@ -69,7 +73,7 @@ class TracearrClient:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        self.session = niquests.AsyncSession()
+        self.session = service_session()
         self._request_lock = asyncio.Lock()
         self._last_request_at = 0.0
 

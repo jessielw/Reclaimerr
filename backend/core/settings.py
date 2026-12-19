@@ -119,6 +119,15 @@ class Settings(BaseSettings):
         ),
     )
 
+    auth_sso_auto_login: bool = Field(
+        default=False,
+        description=(
+            "Send visitors straight to the configured SSO provider instead of "
+            "showing the login page. Only applies while SSO is configured and "
+            "allowed; AUTH_FORCE_LOCAL_LOGIN turns it off."
+        ),
+    )
+
     # trusted reverse-proxy authentication
     forward_auth_enabled: bool = Field(
         default=False,
@@ -166,6 +175,17 @@ class Settings(BaseSettings):
     cookie_secure: bool = Field(
         default=False,
         description="Set to True when serving behind HTTPS to mark auth cookies as Secure.",
+    )
+
+    # TLS verification for user-configured services
+    service_tls_verify: bool = Field(
+        default=True,
+        description=(
+            "Verify TLS certificates when connecting to configured services (media "
+            "servers, Radarr, Sonarr, Seerr, Tautulli, Tracearr, Scryer). Set to "
+            "false to accept self-signed or otherwise untrusted certificates. "
+            "Public endpoints such as TMDB and plex.tv are always verified."
+        ),
     )
 
     # TMDB API configuration

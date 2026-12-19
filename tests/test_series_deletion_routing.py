@@ -958,8 +958,9 @@ def test_season_multi_sonarr_uses_path_matched_ref(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("removed_resolution", ["1080p", "2160p"])
+@pytest.mark.parametrize("inventory", ["complete", "missing_size", "unavailable"])
 def test_season_survives_when_another_sonarr_still_holds_a_copy(
-    monkeypatch, removed_resolution
+    monkeypatch, removed_resolution, inventory
 ) -> None:
     """A show held twice keeps its season record when only one copy is deleted.
 
@@ -1024,10 +1025,37 @@ def test_season_survives_when_another_sonarr_still_holds_a_copy(
                             "seasonNumber": 1,
                             "episodeNumber": 1,
                             "episodeFileId": 900,
-                        }
+                        },
+                        {
+                            "id": 701,
+                            "seasonNumber": 1,
+                            "episodeNumber": 2,
+                            "episodeFileId": 900,
+                        },
+                        {
+                            "id": 702,
+                            "seasonNumber": 1,
+                            "episodeNumber": 3,
+                            "episodeFileId": 902,
+                        },
                     ]
                 }
             )
+
+            async def get_episode_files(series_id):
+                assert series_id == arr_ids[1]
+                assert not matched_sonarr.deleted_seasons
+                if inventory == "unavailable":
+                    raise OSError("Sonarr file inventory is unavailable")
+                return [
+                    {"id": 900, "size": 1024**3 if inventory == "complete" else None},
+                    {"id": 901, "size": 10 * 1024**3},
+                    {"id": 902, "size": 1024**3},
+                ]
+
+            matched_sonarr.get_episode_files = AsyncMock(side_effect=get_episode_files)
+            notify = AsyncMock()
+            monkeypatch.setattr(notifications, "notify_all_users", notify)
             media = FakeMediaServer()
             _patch_services(
                 monkeypatch,
@@ -1035,12 +1063,19 @@ def test_season_survives_when_another_sonarr_still_holds_a_copy(
                 media,
             )
 
-            deleted = await cleanup._delete_season_candidates(
-                restrict_to_ids=frozenset([candidate_id]),
-                approved_by="tester",
-            )
+            async with notifications.batch_cleanup_removal_notifications():
+                deleted = await cleanup._delete_season_candidates(
+                    restrict_to_ids=frozenset([candidate_id]),
+                    approved_by="tester",
+                )
 
             assert deleted == 1
+            matched_sonarr.get_episode_files.assert_awaited_once_with(arr_ids[1])
+            expected_size = 2 * 1024**3 if inventory == "complete" else None
+            notify.assert_awaited_once()
+            context = notify.await_args.kwargs["context"]
+            assert context["total_reclaimed_bytes"] == expected_size
+            assert len(context["removals"]) == 1
             # only the targeted copy's files go
             assert matched_sonarr.deleted_seasons == [(22, 1)]
             assert surviving_sonarr.deleted_seasons == []
@@ -1053,6 +1088,7 @@ def test_season_survives_when_another_sonarr_still_holds_a_copy(
                 seasons = (await db.execute(select(Season))).scalars().all()
                 assert len(seasons) == 1
                 history = (await db.scalars(select(ReclaimHistory))).one()
+                assert history.size == expected_size
                 assert (
                     history.attributes["removed_copy_resolution"] == removed_resolution
                 )

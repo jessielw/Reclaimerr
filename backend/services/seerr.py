@@ -13,7 +13,11 @@ from tenacity import (
     wait_exponential,
 )
 
-from backend.core.utils.request import format_http_failure, should_retry_on_status
+from backend.core.utils.request import (
+    format_http_failure,
+    service_session,
+    should_retry_on_status,
+)
 from backend.enums import MediaType, SeerrRequestStatus
 from backend.models.services.health import HealthResult
 from backend.models.services.seerr import (
@@ -330,7 +334,7 @@ class SeerrClient:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
 
-        self.session = niquests.AsyncSession()
+        self.session = service_session()
         self.session.headers.update(
             {
                 "X-Api-Key": self.api_key,
@@ -629,7 +633,7 @@ class SeerrClient:
     @staticmethod
     async def test_service(url: str, api_key: str) -> bool:
         """Test Seerr service connection without full initialization."""
-        async with niquests.AsyncSession() as session:
+        async with service_session() as session:
             response = await session.get(
                 f"{url.rstrip('/')}/api/v1/auth/me",
                 headers={"X-Api-Key": api_key},

@@ -2,6 +2,7 @@ import { writable } from "svelte/store";
 import type { UserProfile } from "$lib/types/shared";
 import type { AuthState } from "$lib/types/auth";
 import { setDateFormat } from "$lib/stores/date-format";
+import { setSsoAutoLoginSuppressed } from "$lib/utils/sso-auto-login";
 
 function createAuthStore() {
   const { subscribe, set, update } = writable<AuthState>({
@@ -21,6 +22,7 @@ function createAuthStore() {
       if (response.ok) {
         const user = await response.json();
         setDateFormat(user.date_format);
+        setSsoAutoLoginSuppressed(false);
         set({
           isAuthenticated: true,
           user,
@@ -63,6 +65,7 @@ function createAuthStore() {
 
   const applyAuthResponse = (data: { user: UserProfile }) => {
     setDateFormat(data.user.date_format);
+    setSsoAutoLoginSuppressed(false);
     set({
       isAuthenticated: true,
       user: data.user,
@@ -124,6 +127,7 @@ function createAuthStore() {
 
     // logout
     logout: async () => {
+      setSsoAutoLoginSuppressed(true);
       try {
         await fetch("/api/auth/logout", {
           method: "POST",

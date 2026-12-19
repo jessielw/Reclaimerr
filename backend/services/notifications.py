@@ -1042,7 +1042,9 @@ async def _notify_cleanup_removals(
             event.tmdb_id or event.candidate_id,
             title,
             scope,
-            (path or event.movie_version_id) if is_file else event.candidate_id,
+            (path or event.movie_version_id)
+            if is_file
+            else (event.candidate_id, event.service_config_id),
         )
         if key in removals and removals[key]["reclaimed_bytes"] is not None:
             continue

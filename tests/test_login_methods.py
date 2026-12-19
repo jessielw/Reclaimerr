@@ -106,7 +106,36 @@ def test_default_login_methods_preserve_existing_behavior(monkeypatch):
                 "media_enabled": True,
                 "sso_enabled": True,
                 "local_recovery_active": False,
+                "sso_auto_login": False,
             }
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("auto_login", "allow_sso", "force_local", "expected"),
+    [
+        (True, True, False, True),
+        (False, True, False, False),
+        # SSO disallowed by the saved policy: nothing to redirect to
+        (True, False, False, False),
+        # recovery must reach the login form, so it beats auto-login
+        (True, True, True, False),
+    ],
+)
+def test_sso_auto_login_flag(auto_login, allow_sso, force_local, expected, monkeypatch):
+    monkeypatch.setattr(settings, "auth_sso_auto_login", auto_login)
+    monkeypatch.setattr(settings, "auth_force_local_login", force_local)
+
+    async def run():
+        async with _database() as db:
+            db.add(_sso_settings(allow_sso_login=allow_sso))
+            await db.commit()
+            async with AsyncClient(
+                transport=ASGITransport(app=_app(db)), base_url="http://test"
+            ) as client:
+                methods = (await client.get("/api/auth/methods")).json()
+            assert methods["sso_auto_login"] is expected
 
     asyncio.run(run())
 

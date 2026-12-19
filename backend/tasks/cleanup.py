@@ -13433,6 +13433,7 @@ async def _delete_season_candidates(
 
         season_number = season.season_number
         deleted_via_sonarr = False
+        sonarr_season_size: int | None = None
 
         # determine arr_action for this candidate
         cand_arr_action = _get_arr_action(
@@ -13522,13 +13523,13 @@ async def _delete_season_candidates(
                 )
                 continue
 
-            season_file_ids = [
-                ep.get("episodeFileId")
+            season_file_ids = {
+                file_id
                 for ep in sonarr_episodes
                 if ep.get("seasonNumber") == season_number
                 and isinstance(file_id := ep.get("episodeFileId"), int)
                 and file_id > 0
-            ]
+            }
             if not season_file_ids:
                 empty_ref = empty_ref or ref
                 last_sonarr_error = (
@@ -13581,6 +13582,30 @@ async def _delete_season_candidates(
                 # for this ref.
                 deleted_via_sonarr = True
                 break
+
+            sonarr_season_size = None
+            if len(refs) > 1 or not season.size:
+                # The shared Season row can include files from other Sonarr copies.
+                # Capture the selected instance's file sizes before deleting them.
+                try:
+                    files = await ref_client.get_episode_files(ref.arr_series_id)
+                    sizes_by_id = {
+                        _coerce_int(file.get("id")): size
+                        for file in files
+                        if (size := _coerce_int(file.get("size"))) and size > 0
+                    }
+                    if season_file_ids <= sizes_by_id.keys():
+                        sonarr_season_size = sum(
+                            sizes_by_id[file_id] for file_id in season_file_ids
+                        )
+                except PlaybackDeferred:
+                    raise
+                except Exception as exc:
+                    LOG.debug(
+                        f"Could not estimate size of '{series_obj.title}' "
+                        f"S{season_number:02d} on Sonarr config "
+                        f"{ref.service_config_id}: {exc}"
+                    )
 
             season_folder: Path | None = None
             if cand_arr_action == "unmonitor":
@@ -13870,6 +13895,14 @@ async def _delete_season_candidates(
                 action=cand_arr_action,
             )
 
+        reclaimed_bytes = sonarr_season_size if deleted_via_sonarr else None
+        if (
+            reclaimed_bytes is None
+            and not season_kept_by_other_copy
+            and (not deleted_via_sonarr or len(refs) == 1)
+        ):
+            reclaimed_bytes = season.size or None
+
         # remove candidate and update series size in DB
         async with async_db() as db:
             if cand_arr_action == "unmonitor_only":
@@ -13936,7 +13969,9 @@ async def _delete_season_candidates(
                         media_type=MediaType.SERIES,
                         tmdb_id=series_obj.tmdb_id,
                         name=f"{series_obj.title} S{season_number:02d}",
-                        size=season.size,
+                        size=season.size
+                        if cand_arr_action == "unmonitor_only"
+                        else reclaimed_bytes,
                         attributes=attributes,
                         action="unmonitored_only"
                         if cand_arr_action == "unmonitor_only"
@@ -13967,7 +14002,7 @@ async def _delete_season_candidates(
             service_type=event_service_type,
             season_id=season.id,
             season_number=season_number,
-            reclaimed_bytes=None if season_kept_by_other_copy else season.size or None,
+            reclaimed_bytes=reclaimed_bytes,
         )
         if sonarr_ref_config_id is not None and sonarr_ref_id is not None:
             sonarr_refresh_after_season_ops.setdefault(sonarr_ref_config_id, set()).add(
