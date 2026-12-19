@@ -249,6 +249,7 @@ class LoginMethodsResponse(BaseModel):
     media_enabled: bool = True
     sso_enabled: bool = True
     local_recovery_active: bool = False
+    sso_auto_login: bool = False
 
 
 class OIDCAuthStatusResponse(BaseModel):

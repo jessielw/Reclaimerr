@@ -28,7 +28,11 @@ from backend.core.operation_diagnostics import observe_step
 from backend.core.utils.filesystem import normalize_fpath
 from backend.core.utils.language import normalize_language, normalize_languages
 from backend.core.utils.misc import as_float, as_int, normalize_name_list
-from backend.core.utils.request import format_http_failure, should_retry_on_status
+from backend.core.utils.request import (
+    format_http_failure,
+    service_session,
+    should_retry_on_status,
+)
 from backend.core.utils.resolution import guesstimate_resolution
 from backend.enums import LeavingSoonCollectionSort, MediaType, Service
 from backend.models.live_playback import PlaybackSnapshot
@@ -150,7 +154,7 @@ class EmbyServiceBase:
         if service_type not in {Service.EMBY, Service.JELLYFIN}:
             raise ValueError(f"EmbyServiceBase does not support {service_type}")
         self.service_type: Literal[Service.EMBY, Service.JELLYFIN] = service_type
-        self.session = niquests.AsyncSession(timeout=300)
+        self.session = service_session(timeout=300)
         self.session.headers.update(
             {
                 **_authentication_headers(self.service_type, self.api_key),
@@ -2958,7 +2962,7 @@ class EmbyServiceBase:
     @staticmethod
     async def _test_service(url: str, headers: dict[str, str]) -> bool:
         """Test a service connection using its supplied authentication headers."""
-        async with niquests.AsyncSession() as session:
+        async with service_session() as session:
             response = await session.get(
                 f"{url.rstrip('/')}/System/Info",
                 headers=headers,

@@ -518,6 +518,7 @@ export interface LoginMethodsResponse {
   media_enabled: boolean;
   sso_enabled: boolean;
   local_recovery_active: boolean;
+  sso_auto_login: boolean;
 }
 
 export interface OIDCSettings {

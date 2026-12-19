@@ -156,6 +156,10 @@ If an external provider fails or your admin identity cannot sign in:
 
 A trusted proxy that rejects requests before they reach Reclaimerr still needs its own recovery path. For an unrecognized proxy username, see `FORWARD_AUTH_ALLOW_LOCAL_FALLBACK` below; `AUTH_FORCE_LOCAL_LOGIN` does not bypass proxy identity checks.
 
+### SSO Auto-Login
+
+`AUTH_SSO_AUTO_LOGIN=true` skips the login page and signs in with SSO when it is configured and allowed. The login page still appears after signing out, after a failed SSO sign-in, and at `/?auto_login=0`. `AUTH_FORCE_LOCAL_LOGIN` disables it.
+
 ## Import Users from a Media Server
 
 Users with **Manage users** permission can import accounts under **Settings → Users → Import from media server**.

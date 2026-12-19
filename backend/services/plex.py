@@ -29,7 +29,11 @@ from backend.core.tmdb import AsyncTMDBClient
 from backend.core.utils.filesystem import normalize_fpath
 from backend.core.utils.language import normalize_language, normalize_languages
 from backend.core.utils.misc import as_float, as_int, normalize_name_list
-from backend.core.utils.request import format_http_failure, should_retry_on_status
+from backend.core.utils.request import (
+    format_http_failure,
+    service_session,
+    should_retry_on_status,
+)
 from backend.core.utils.resolution import guesstimate_resolution
 from backend.enums import LeavingSoonCollectionSort, MediaType, Service
 from backend.models.live_playback import PlaybackSnapshot
@@ -197,7 +201,7 @@ class PlexService:
         self._anidb_mappings_expires_at: datetime | None = None
         self._external_id_resolution_cache: dict[tuple[MediaType, str, str], int] = {}
 
-        self.session = niquests.AsyncSession(timeout=300)
+        self.session = service_session(timeout=300)
         self.session.headers.update(
             {
                 "X-Plex-Token": self.token,
@@ -2297,6 +2301,13 @@ class PlexService:
             aliases_by_id.setdefault(account_id, set()).update(aliases)
         return aliases_by_id
 
+    def _plex_tv_session(self) -> niquests.AsyncSession:
+        """Session for plex.tv, which is public: TLS stays verified whatever
+        SERVICE_TLS_VERIFY says, so the Plex token is never sent unverified."""
+        session = niquests.AsyncSession()
+        session.headers.update(self.session.headers)
+        return session
+
     async def _fetch_owner_aliases(self) -> tuple[str, set[str]] | None:
         """Return the server owner's Plex account id and aliases.
 
@@ -2304,11 +2315,12 @@ class PlexService:
         plays stay keyed by the bare account id Plex reports in history.
         """
         try:
-            response = await self.session.get(
-                "https://plex.tv/api/v2/user",
-                headers={"accept": "application/json", "X-Plex-Token": self.token},
-                timeout=30,
-            )
+            async with self._plex_tv_session() as plex_tv:
+                response = await plex_tv.get(
+                    "https://plex.tv/api/v2/user",
+                    headers={"accept": "application/json", "X-Plex-Token": self.token},
+                    timeout=30,
+                )
             response.raise_for_status()
             payload = response.json() if response.content else {}
         except Exception as e:
@@ -2333,15 +2345,16 @@ class PlexService:
         """Return every Plex account that can appear in this server's history."""
         entries: dict[str, set[str]] = {}
         try:
-            response = await self.session.get(
-                "https://plex.tv/api/users",
-                params={
-                    "X-Plex-Client-Identifier": self._plex_client_identifier,
-                    "X-Plex-Token": self.token,
-                },
-                headers={"Accept": "application/xml"},
-                timeout=60,
-            )
+            async with self._plex_tv_session() as plex_tv:
+                response = await plex_tv.get(
+                    "https://plex.tv/api/users",
+                    params={
+                        "X-Plex-Client-Identifier": self._plex_client_identifier,
+                        "X-Plex-Token": self.token,
+                    },
+                    headers={"Accept": "application/xml"},
+                    timeout=60,
+                )
             response.raise_for_status()
             entries.update(self._parse_plex_user_aliases_xml(response.text or ""))
         except Exception as e:
@@ -2363,15 +2376,16 @@ class PlexService:
     async def _fetch_plex_tv_user_map(self) -> dict[str, str]:
         """Fetch Plex account users from Plex.tv and map accountID -> display name."""
         try:
-            response = await self.session.get(
-                "https://plex.tv/api/users",
-                params={
-                    "X-Plex-Client-Identifier": self._plex_client_identifier,
-                    "X-Plex-Token": self.token,
-                },
-                headers={"Accept": "application/xml"},
-                timeout=60,
-            )
+            async with self._plex_tv_session() as plex_tv:
+                response = await plex_tv.get(
+                    "https://plex.tv/api/users",
+                    params={
+                        "X-Plex-Client-Identifier": self._plex_client_identifier,
+                        "X-Plex-Token": self.token,
+                    },
+                    headers={"Accept": "application/xml"},
+                    timeout=60,
+                )
             response.raise_for_status()
             user_map = self._parse_plex_users_xml(response.text or "")
             if not user_map:
@@ -3267,7 +3281,7 @@ class PlexService:
     @staticmethod
     async def test_service(url: str, api_key: str) -> bool:
         """Test Plex service connection without full initialization."""
-        async with niquests.AsyncSession() as session:
+        async with service_session() as session:
             response = await session.get(
                 f"{url.rstrip('/')}/identity",
                 headers={"X-Plex-Token": api_key, "Accept": "application/json"},

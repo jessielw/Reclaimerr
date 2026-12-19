@@ -56,6 +56,7 @@ from backend.core.logger import LOG
 from backend.core.service_bootstrap import load_enabled_services
 from backend.core.service_manager import service_manager
 from backend.core.settings import settings
+from backend.core.utils.request import service_tls_unverified
 from backend.core.worker import start_worker_pool
 from backend.database import async_db, close_db, init_db
 from backend.jobs.queue import reset_stale_jobs
@@ -125,6 +126,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     "proxy identity will fall back to local password login. Remove "
                     "this variable once the matching user exists."
                 )
+
+        if service_tls_unverified():
+            LOG.warning(
+                "SERVICE_TLS_VERIFY is false: TLS certificates of configured services "
+                "are not verified. Use only on a network you trust."
+            )
+        elif not settings.service_tls_verify:
+            LOG.info("SERVICE_TLS_VERIFY=false is ignored: a CA bundle is set")
 
         # init db
         await init_db()

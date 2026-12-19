@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 import niquests
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.core.utils.request import service_session
 from backend.models.services.health import HealthResult
 
 _CONNECTION_QUERY = """
@@ -62,7 +63,7 @@ class ScryerClient:
             )
 
         try:
-            async with niquests.AsyncSession() as session:
+            async with service_session() as session:
                 response = await session.post(
                     f"{self.base_url}/graphql",
                     json={"query": _CONNECTION_QUERY},

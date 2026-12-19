@@ -4,7 +4,12 @@ import asyncio
 import base64
 import hashlib
 import json
+import socket
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -94,6 +99,14 @@ def _make_plex_poll_request(*, flow_cookie: str | None = None) -> Request:
         "server": ("testserver", 80),
     }
     return Request(scope)
+
+
+_DISCOVERY_METADATA = {
+    "issuer": "https://auth.example.com",
+    "authorization_endpoint": "https://auth.example.com/authorize",
+    "token_endpoint": "https://auth.example.com/token",
+    "jwks_uri": "https://auth.example.com/jwks",
+}
 
 
 def _make_oidc_start_request(*, scheme: str = "http") -> Request:
@@ -436,6 +449,9 @@ def test_oidc_start_stores_sanitized_return_to(monkeypatch) -> None:
             await db_session.commit()
 
             class FakeOIDCClient:
+                async def load_server_metadata(self):
+                    return _DISCOVERY_METADATA
+
                 async def authorize_redirect(
                     self,
                     request: Request,
@@ -466,6 +482,116 @@ def test_oidc_start_stores_sanitized_return_to(monkeypatch) -> None:
     asyncio.run(run())
 
 
+@contextmanager
+def _unavailable_issuer(failure: str) -> Iterator[str]:
+    """An issuer whose discovery endpoint answers 503, or that refuses connections."""
+    if failure == "connection_refused":
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        yield f"http://127.0.0.1:{port}"  # nothing listens once the socket closes
+        return
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def _oidc_start_with_real_client(
+    issuer_url: str | None, mode: str, *, allow_sso: bool = True
+) -> auth_routes.Response:
+    """Run /oidc/start with the real Authlib client (no OIDC settings if issuer_url is None)."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_maker = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+    try:
+        async with session_maker() as db_session:
+            if issuer_url is not None:
+                db_session.add(
+                    OIDCSettings(
+                        enabled=True,
+                        issuer_url=issuer_url,
+                        client_id="reclaimerr",
+                        client_secret=fer_encrypt("secret"),
+                        allow_sso_login=allow_sso,
+                    )
+                )
+                await db_session.commit()
+            request = _make_oidc_start_request()
+            request.scope["session"] = {}
+            return await auth_routes.oidc_start(
+                request=request,
+                return_to="/#/auth/complete",
+                mode=mode,
+                db=db_session,
+            )
+    finally:
+        await engine.dispose()
+
+
+def _returned_auth_error(response: auth_routes.Response) -> str:
+    """The error a redirect-mode failure hands back to the login flow."""
+    assert response.status_code == 302
+    location = urlsplit(response.headers["location"])
+    assert location.fragment == "/auth/complete"  # auth-complete → login form
+    return parse_qs(location.query)["auth_error"][0]
+
+
+@pytest.mark.parametrize("failure", ["discovery_503", "connection_refused"])
+def test_oidc_start_discovery_failure_returns_to_login_form(failure: str) -> None:
+    with _unavailable_issuer(failure) as issuer_url:
+        response = asyncio.run(_oidc_start_with_real_client(issuer_url, "redirect"))
+
+    assert _returned_auth_error(response) == (
+        "Failed to fetch OIDC discovery metadata from "
+        f"{issuer_url}/.well-known/openid-configuration"
+    )
+
+
+def test_oidc_start_without_settings_returns_to_login_form() -> None:
+    response = asyncio.run(_oidc_start_with_real_client(None, "redirect"))
+
+    assert _returned_auth_error(response) == "OIDC login is not configured"
+
+
+@pytest.mark.parametrize(
+    ("failure", "mode", "status_code"),
+    [
+        ("discovery_503", "popup", 503),
+        # the login-method policy gate stays a plain 403 in every mode
+        ("sso_disallowed", "redirect", 403),
+    ],
+)
+def test_oidc_start_failures_that_still_raise(
+    failure: str, mode: str, status_code: int
+) -> None:
+    with _unavailable_issuer(failure) as issuer_url:
+        with pytest.raises(auth_routes.HTTPException) as exc:
+            asyncio.run(
+                _oidc_start_with_real_client(
+                    issuer_url, mode, allow_sso=failure != "sso_disallowed"
+                )
+            )
+
+    assert exc.value.status_code == status_code
+
+
 def test_oidc_start_uses_absolute_return_to_origin_for_callback(monkeypatch) -> None:
     async def run() -> None:
         engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
@@ -493,6 +619,9 @@ def test_oidc_start_uses_absolute_return_to_origin_for_callback(monkeypatch) -> 
             captured: dict[str, str] = {}
 
             class FakeOIDCClient:
+                async def load_server_metadata(self):
+                    return _DISCOVERY_METADATA
+
                 async def authorize_redirect(
                     self,
                     request: Request,

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 import niquests
 from tenacity import RetryError
+
+from backend.core.settings import settings
 
 RETRY_CODES = (429, 503, 502, 504)
 
@@ -20,6 +24,67 @@ _QUERY_SECRET_RE = re.compile(rf"(?i)\b({_SECRET_KEY_PATTERN}=)([^&\s]+)")
 _KV_SECRET_RE = re.compile(
     rf"(?i)([\"']?{_SECRET_KEY_PATTERN}[\"']?\s*[:=]\s*)([\"']?)([^\"',}}\s&]+)([\"']?)"
 )
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def service_tls_unverified() -> bool:
+    """Whether requests to configured services skip TLS certificate checks.
+
+    SERVICE_TLS_VERIFY=false asks for it, but a custom CA bundle
+    (REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE) takes precedence, as documented.
+    """
+    if settings.service_tls_verify:
+        return False
+    return not (
+        os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    )
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    return (
+        scheme,
+        (parts.hostname or "").lower(),
+        parts.port or _DEFAULT_PORTS.get(scheme),
+    )
+
+
+class CrossOriginRedirectError(niquests.exceptions.RequestException):
+    """A configured service redirected to another origin while TLS checks are off."""
+
+
+class _UnverifiedServiceSession(niquests.AsyncSession):
+    """TLS verification off, and never carried to another origin.
+
+    niquests keeps ``verify=False`` across redirects, so a redirect to another
+    host would go unverified too. A cross-origin redirect raises instead: handing
+    back the 3xx would pass ``raise_for_status()`` and look like success.
+    """
+
+    def rebuild_method(self, prepared_request: Any, response: Any) -> None:
+        # niquests calls this once per hop, after releasing the connection and
+        # resolving the Location header to an absolute URL.
+        if _origin(prepared_request.url or "") != _origin(response.url or ""):
+            raise CrossOriginRedirectError(
+                f"Refused a redirect from {_origin(response.url or '')[1]} to "
+                "another origin because SERVICE_TLS_VERIFY is false. Use the "
+                "service's final URL."
+            )
+        super().rebuild_method(prepared_request, response)
+
+
+def service_session(**kwargs: Any) -> niquests.AsyncSession:
+    """HTTP session for a user-configured service, honouring SERVICE_TLS_VERIFY.
+
+    Only for traffic to the user's own servers: public endpoints (TMDB, plex.tv,
+    update checks) keep normal certificate checks.
+    """
+    if service_tls_unverified():
+        return _UnverifiedServiceSession(verify=False, **kwargs)
+    return niquests.AsyncSession(**kwargs)
 
 
 def should_retry_on_status(exception: BaseException) -> bool:
