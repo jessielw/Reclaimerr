@@ -120,3 +120,42 @@ def test_silo_unidentified_playback_is_unavailable(monkeypatch):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_silo_playback_resolves_only_selected_version(monkeypatch):
+    async def run():
+        client = SiloClient("test", "http://silo")
+        monkeypatch.setattr(
+            client,
+            "_list",
+            AsyncMock(
+                return_value=[{"media_item_id": "episode", "media_file_id": "2"}]
+            ),
+        )
+        monkeypatch.setattr(
+            client,
+            "get_catalog",
+            AsyncMock(
+                return_value=[
+                    {
+                        "content_id": "episode",
+                        "series_id": "series",
+                        "versions": [
+                            {"file_id": "1", "file_path": "/media/other.mkv"},
+                            {"file_id": "2", "file_path": "/media/current.mkv"},
+                        ],
+                    }
+                ]
+            ),
+        )
+        try:
+            snapshot = await client.get_live_sessions()
+            assert snapshot.available
+            [active] = snapshot.sessions
+            assert active.paths == ("/media/current.mkv",)
+            assert active.parent_ids == ("series",)
+            assert active.media_id == "2"
+        finally:
+            await client.close()
+
+    asyncio.run(run())

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from asyncio import gather
+from pathlib import PurePosixPath
+
 from backend.core.utils.request import format_http_failure, service_session
 from backend.models.live_playback import LiveSession, PlaybackSnapshot
 from backend.models.services.health import HealthResult
@@ -67,7 +70,8 @@ class SiloClient:
                     "Silo must expose catalog file paths to this API key."
                 )
             await self.get_libraries()
-            await self.get_live_sessions()
+            await self._get("admin/sessions/capabilities")
+            await self._get("admin/playback-history/capabilities")
         except Exception as exc:
             message = format_http_failure(action="Silo connection check", exception=exc)
             return HealthResult.failed(message)
@@ -90,7 +94,7 @@ class SiloClient:
         return await self._list("admin/playback-history")
 
     async def get_live_sessions(self) -> PlaybackSnapshot:
-        sessions: list[LiveSession] = []
+        active: list[tuple[str, str | None]] = []
         for row in await self._list("admin/sessions"):
             raw_item_id = row.get("media_item_id")
             raw_file_id = row.get("media_file_id")
@@ -100,10 +104,64 @@ class SiloClient:
             file_id = (
                 raw_file_id if isinstance(raw_file_id, str) and raw_file_id else None
             )
-            if item_id is None and file_id is None:
+            if row.get("media_type") in {"audiobook", "ebook", "podcast"}:
+                continue
+            if item_id is None:
                 return PlaybackSnapshot(
                     available=False,
-                    unavailable_reason="Silo reported playback without a catalog or file ID",
+                    unavailable_reason="Silo reported playback without a catalog ID",
                 )
-            sessions.append(LiveSession(item_id=item_id, media_id=file_id))
+            active.append((item_id, file_id))
+
+        ids = sorted({item_id for item_id, _ in active})
+        results = await gather(
+            *(self.get_catalog(content_ids=item_id) for item_id in ids)
+        )
+        catalog = {
+            row["content_id"]: row
+            for result in results
+            for row in result
+            if isinstance(row.get("content_id"), str)
+        }
+        sessions: list[LiveSession] = []
+        for item_id, file_id in active:
+            item = catalog.get(item_id, {})
+            versions = item.get("versions")
+            paths = {
+                path
+                for version in (versions if isinstance(versions, list) else [])
+                if isinstance(version, dict)
+                and (file_id is None or version.get("file_id") == file_id)
+                and isinstance(path := version.get("file_path"), str)
+                and path
+            }
+            if not paths:
+                return PlaybackSnapshot(
+                    available=False,
+                    unavailable_reason="Silo did not expose the active file in its catalog",
+                )
+            series_id = item.get("series_id")
+            sessions.append(
+                LiveSession(
+                    item_id=item_id,
+                    media_id=file_id,
+                    paths=tuple(sorted(paths)),
+                    parent_ids=(series_id,)
+                    if isinstance(series_id, str) and series_id
+                    else (),
+                )
+            )
         return PlaybackSnapshot(sessions=tuple(sessions))
+
+    async def scan_item_path(self, path: str) -> None:
+        """Ask Silo to recheck the parent of a file that Reclaimerr removed."""
+        folder = PurePosixPath(path.replace("\\", "/")).parent
+        if not folder.is_absolute() or folder == PurePosixPath("/"):
+            raise ValueError("A Silo library path is required for a targeted rescan")
+        response = await self.session.post(
+            f"{self.api_url}/scan",
+            headers=self._headers,
+            json={"path": folder.as_posix()},
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
