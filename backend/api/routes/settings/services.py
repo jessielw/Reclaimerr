@@ -667,6 +667,11 @@ async def set_service_settings(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Set service settings for a given service."""
+    if data.service_type is Service.SILO:
+        raise HTTPException(
+            status_code=400,
+            detail="Silo currently supports connection testing only.",
+        )
     if data.service_type is Service.SCRYER:
         data.name = _default_service_name(Service.SCRYER)
     service_name = data.name or _default_service_name(data.service_type)

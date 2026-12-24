@@ -15,6 +15,7 @@ from backend.services.plex import PlexService
 from backend.services.radarr import RadarrClient
 from backend.services.scryer import ScryerClient
 from backend.services.seerr import SeerrClient
+from backend.services.silo import SiloClient
 from backend.services.sonarr import SonarrClient
 from backend.services.tautulli import TautulliClient
 from backend.services.tracearr import TracearrClient
@@ -258,6 +259,20 @@ class ServiceManager:
                 return await EmbyService.test_service(url, api_key), ""
             elif service_type is Service.PLEX:
                 return await PlexService.test_service(url, api_key), ""
+            elif service_type is Service.SILO:
+                client = SiloClient(api_key, url)
+                try:
+                    capabilities = await client.get_catalog_capabilities()
+                    if capabilities.get("item_file_paths") is not True:
+                        return (
+                            False,
+                            "Silo must support catalog file paths for this API key.",
+                        )
+                    await client.get_libraries()
+                    await client.get_live_sessions()
+                    return True, ""
+                finally:
+                    await client.close()
             elif service_type is Service.RADARR:
                 return await RadarrClient.test_service(url, api_key), ""
             elif service_type is Service.SONARR:
