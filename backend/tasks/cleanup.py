@@ -5328,6 +5328,7 @@ LEAVING_SOON_MEDIA_SERVICES = {
     Service.PLEX,
     Service.JELLYFIN,
     Service.EMBY,
+    Service.SILO,
 }
 
 

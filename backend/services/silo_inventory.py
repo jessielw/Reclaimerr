@@ -28,7 +28,7 @@ from backend.models.media import (
     NativePlaybackSnapshot,
 )
 
-from .silo import SiloClient
+from .silo_collections import SiloCollectionClient
 
 
 class _Library(BaseModel):
@@ -94,7 +94,7 @@ def _latest_play(plays: Iterable[NativePlaybackSnapshot]) -> datetime | None:
     return max((p.last_activity_at for p in plays if p.last_activity_at), default=None)
 
 
-class SiloService(SiloClient):
+class SiloService(SiloCollectionClient):
     """Prepare inventory without treating finalized sessions as full watch state.
 
     Silo's administrator playback log does not expose every profile's current
