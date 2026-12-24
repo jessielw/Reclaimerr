@@ -93,9 +93,9 @@ class SiloCollectionClient(SiloClient):
                 await self._remove_managed_collection(path)
             return
         libraries = {
-            row["id"]
+            library_id
             for row in await self.get_libraries()
-            if row.get("type") == kind and isinstance(row.get("id"), str)
+            if row.get("type") == kind and isinstance(library_id := row.get("id"), str)
         }
         if not libraries:
             raise ValueError(

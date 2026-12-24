@@ -479,8 +479,8 @@ async def _delete_local_silo_duplicate(
         confirmed = {
             (item_id, version.get("file_id"))
             for row in rows
-            if isinstance(row.get("versions"), list)
-            for version in row["versions"]
+            if isinstance(versions := row.get("versions"), list)
+            for version in versions
             if isinstance(version, dict)
             and isinstance(version.get("file_path"), str)
             and normalize_fpath(version["file_path"]) == expected
