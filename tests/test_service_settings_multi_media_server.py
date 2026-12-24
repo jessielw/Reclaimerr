@@ -62,7 +62,10 @@ async def _make_session() -> tuple[async_sessionmaker[AsyncSession], object]:
     return session_maker, engine
 
 
-def test_creating_second_same_type_media_server_by_name_succeeds(monkeypatch):
+@pytest.mark.parametrize("media_server", [Service.PLEX, Service.SILO])
+def test_creating_second_same_type_media_server_by_name_succeeds(
+    monkeypatch, media_server
+):
     async def run() -> None:
         session_maker, engine = await _make_session()
         monkeypatch.setattr(
@@ -80,7 +83,7 @@ def test_creating_second_same_type_media_server_by_name_succeeds(monkeypatch):
                 ServiceConfigUpdate(
                     id=None,
                     name="Plex House",
-                    service_type=Service.PLEX,
+                    service_type=media_server,
                     base_url="http://plex-house",
                     api_key="key-house",
                     enabled=True,
@@ -99,7 +102,7 @@ def test_creating_second_same_type_media_server_by_name_succeeds(monkeypatch):
                 ServiceConfigUpdate(
                     id=None,
                     name="Plex Cabin",
-                    service_type=Service.PLEX,
+                    service_type=media_server,
                     base_url="http://plex-cabin",
                     api_key="key-cabin",
                     enabled=True,
@@ -115,7 +118,7 @@ def test_creating_second_same_type_media_server_by_name_succeeds(monkeypatch):
                 (
                     await db.execute(
                         select(ServiceConfig).where(
-                            ServiceConfig.service_type == Service.PLEX
+                            ServiceConfig.service_type == media_server
                         )
                     )
                 )
@@ -125,11 +128,11 @@ def test_creating_second_same_type_media_server_by_name_succeeds(monkeypatch):
             assert {row.name for row in rows} == {"Plex House", "Plex Cabin"}
             assert len({row.id for row in rows}) == 2
 
-            # GET /services must return both under plex.instances, not just one
+            # GET /services must return both instances.
             response = await get_service_settings(_admin_user(), db)
-            plex_bucket = response[Service.PLEX]
-            assert len(plex_bucket["instances"]) == 2
-            assert {inst["name"] for inst in plex_bucket["instances"]} == {
+            bucket = response[media_server]
+            assert len(bucket["instances"]) == 2
+            assert {inst["name"] for inst in bucket["instances"]} == {
                 "Plex House",
                 "Plex Cabin",
             }

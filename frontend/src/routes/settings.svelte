@@ -336,6 +336,7 @@
     [SettingsTab.Jellyfin]: "idle",
     [SettingsTab.Emby]: "idle",
     [SettingsTab.Plex]: "idle",
+    [SettingsTab.Silo]: "idle",
     [SettingsTab.General]: "idle",
     [SettingsTab.Authentication]: "idle",
     [SettingsTab.Integrations]: "idle",

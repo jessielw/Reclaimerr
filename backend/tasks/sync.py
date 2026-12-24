@@ -657,6 +657,13 @@ async def _build_movie_supplemental_matches(
 
 def _episode_item_id(episode: AggregatedEpisodeData, service: Service) -> str | None:
     """Return the item id a media server uses for one episode."""
+    if service is Service.SILO:
+        item_ids = {
+            version.service_item_id
+            for version in episode.versions
+            if version.service is Service.SILO
+        }
+        return next(iter(item_ids)) if len(item_ids) == 1 else None
     return {
         Service.PLEX: episode.plex_rating_key,
         Service.JELLYFIN: episode.jellyfin_episode_id,

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from asyncio import gather
+from asyncio import gather, sleep
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -28,16 +28,29 @@ class SiloClient:
         *,
         profile_id: str | None = None,
     ) -> dict[str, object]:
-        response = await self.session.get(
-            f"{self.api_url}/{path}",
-            headers=(
-                {**self._headers, "X-Profile-Id": profile_id}
-                if profile_id is not None
-                else self._headers
-            ),
-            params=params,
-            timeout=self.timeout,
+        headers = (
+            {**self._headers, "X-Profile-Id": profile_id}
+            if profile_id is not None
+            else self._headers
         )
+        for delay in (1, 2, 4, None):
+            response = await self.session.get(
+                f"{self.api_url}/{path}",
+                headers=headers,
+                params=params,
+                timeout=self.timeout,
+            )
+            if response.status_code != 429 or delay is None:
+                break
+            retry_after = response.headers.get("Retry-After", "")
+            wait = (
+                int(retry_after)
+                if retry_after.isascii() and retry_after.isdigit()
+                else delay
+            )
+            if wait > self.timeout:
+                break
+            await sleep(max(wait, delay))
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
@@ -81,6 +94,8 @@ class SiloClient:
             await self.get_libraries()
             await self._get("admin/sessions/capabilities")
             await self._get("admin/playback-history/capabilities")
+            await self._get("admin/collections/capabilities")
+            await self._get("scan/capabilities")
         except Exception as exc:
             message = format_http_failure(action="Silo connection check", exception=exc)
             return HealthResult.failed(message)
@@ -219,7 +234,7 @@ class SiloClient:
             )
         return PlaybackSnapshot(sessions=tuple(sessions))
 
-    async def scan_item_path(self, path: str) -> None:
+    async def scan_item_path(self, path: str, *, warn_unmatched: bool = True) -> None:
         """Ask Silo to recheck the parent of a file that Reclaimerr removed."""
         folder = PurePosixPath(path.replace("\\", "/")).parent
         if not folder.is_absolute() or folder == PurePosixPath("/"):
@@ -230,4 +245,14 @@ class SiloClient:
             json={"path": folder.as_posix()},
             timeout=self.timeout,
         )
+        if response.status_code == 404 and not warn_unmatched:
+            return
         response.raise_for_status()
+
+    async def delete_item(self, item_id: str) -> None:
+        raise ValueError(
+            "Silo has no source media deletion API. Use an Arr-managed delete."
+        )
+
+    async def delete_movie_version(self, item_id: str, media_id: str) -> None:
+        raise ValueError("Silo has no API for deleting an individual source file.")

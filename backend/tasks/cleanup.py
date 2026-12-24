@@ -9597,6 +9597,29 @@ async def _delete_cleanup_candidates_unlocked() -> dict[str, int]:
     LOG.info("Starting automatic cleanup candidate deletion")
 
     async with track_task_execution(Task.DELETE_CLEANUP_CANDIDATES):
+        async with async_db() as session:
+            silo_main = await session.scalar(
+                select(ServiceConfig.id)
+                .where(
+                    ServiceConfig.service_type == Service.SILO,
+                    ServiceConfig.is_main.is_(True),
+                    ServiceConfig.enabled.is_(True),
+                )
+                .limit(1)
+            )
+        if silo_main is not None:
+            LOG.info(
+                "Automatic cleanup deferred because Silo lacks full household watch state"
+            )
+            return {
+                "eligible": 0,
+                "waiting": 0,
+                "skipped": 0,
+                "revalidated_out": 0,
+                "playback_unavailable": 0,
+                "deleted": 0,
+                "failed": 0,
+            }
         summary = await _delete_ordinary_cleanup_candidates()
         await _run_storage_pressure_if_enabled()
         return summary

@@ -91,7 +91,7 @@ class ServiceConfigUpdate(BaseModel):
     api_key: str | None = None  # None = keep existing key (used if frontend changes it)
     enabled: bool
     extra_settings: dict[str, Any] | None = None
-    # only plex/jellyfin/emby are eligible; at most one server may have this True
+    # Only media servers are eligible; at most one server may have this True.
     is_main: bool = False
     libraries: list[dict[str, Any]] | None = None
 

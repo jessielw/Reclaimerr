@@ -4,11 +4,26 @@ Reclaimerr is configured through General Settings, service settings, and a small
 
 ## Core Settings Areas
 
-- **Media servers** - connect Plex, Jellyfin, Emby, Radarr, and Sonarr
+- **Media servers** - connect Plex, Jellyfin, Emby, Silo, Radarr, and Sonarr
 - **Authentication** - choose allowed Local, Media, and SSO login methods, configure OpenID Connect, and customize SSO labels
 - **General Settings** - path mappings, move destinations, public application URL, fallback deletion, Leaving Soon, and default auto-delete review periods
 - **Tasks** - schedule scans, tagging, syncs, and optional auto-deletion
 - **Notifications** - configure Apprise destinations, and an instance-wide SMTP server so users can be notified at their account email address. Non-admin users can use Discord, Telegram, Slack, Pushover, Pushbullet, and ntfy.sh right away; any other destination needs an admin to approve it first
+
+## Silo
+
+Add Silo in **Settings → Media Servers**. Use the native server URL, typically
+`http://silo:8090`, and an unscoped Silo administrator API key whose account has
+a primary profile. Select movie and TV libraries after the first library sync.
+If the containers see the media at different paths, set a path mapping for the
+Silo connection.
+
+Reclaimerr reads Silo's recorded playback, protects live sessions, and manages
+Leaving Soon collections through the native API. Automatic cleanup pauses
+when Silo is the main server because its server-wide playback log omits imported
+watch history, manual watched marks, and favorites. Reviewed deletion requires
+a compatible Arr or filesystem workflow. Silo's native API can rescan a path
+after removal.
 
 ## Sonarr versions and episode ordering
 
