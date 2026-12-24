@@ -119,6 +119,8 @@ class ServiceConfigUpdate(BaseModel):
                 allowed.add("tautulli")
             elif self.service_type in {Service.JELLYFIN, Service.EMBY}:
                 allowed.add("playback_reporting")
+            elif self.service_type is Service.SILO:
+                allowed = {"automatic", "silo"}
             if (
                 self.service_type not in MEDIA_SERVERS
                 or not isinstance(settings["playback_history_provider"], str)

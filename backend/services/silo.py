@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from asyncio import gather, sleep
+from datetime import datetime
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
 from backend.core.utils.request import format_http_failure, service_session
 from backend.models.live_playback import LiveSession, PlaybackSnapshot
 from backend.models.services.health import HealthResult
+from backend.services.episode_ordering import normalize_episode_order
 
 
 class SiloClient:
@@ -114,8 +116,14 @@ class SiloClient:
             raise ValueError("Silo returned an invalid library list")
         return items
 
-    async def get_playback_history(self) -> list[dict[str, object]]:
-        return await self._list("admin/playback-history")
+    async def get_accounts(self) -> list[dict[str, object]]:
+        return await self._list("admin/users")
+
+    async def get_playback_history(
+        self, *, since: datetime | None = None
+    ) -> list[dict[str, object]]:
+        filters = {"ended_after": since.isoformat()} if since is not None else {}
+        return await self._list("admin/playback-history", **filters)
 
     async def get_file_ranges(
         self, item_ids: set[str]
@@ -173,6 +181,42 @@ class SiloClient:
                         raise ValueError("Silo returned an invalid multi-episode range")
                     ranges[row["file_id"]] = (start, end)
         return ranges
+
+    async def get_series_episode_order(
+        self, item_id: str, *, library_orders: dict[str, str | None] | None = None
+    ) -> str | None:
+        path = f"admin/items/{quote(item_id, safe='')}/episode-order"
+        payload = await self._get(path, {"orders": "false"})
+        choice = payload.get("choice")
+        if not isinstance(choice, dict) or choice.get("layout") not in {
+            "seasons",
+            "absolute",
+        }:
+            return None
+        provider = choice.get("provider") or payload.get("library_provider")
+        if provider not in {"tvdb", "tmdb"}:
+            return None
+        order_id = choice.get("order_id")
+        if not order_id:
+            return "absolute" if choice["layout"] == "absolute" else "aired"
+        if choice["layout"] != "seasons":
+            return None
+        providers = (await self._get(path, {"orders": "true"})).get("providers")
+        if not isinstance(providers, list):
+            return None
+        for row in providers:
+            if (
+                not isinstance(row, dict)
+                or row.get("provider") != provider
+                or row.get("failed")
+            ):
+                continue
+            orders = row.get("orders")
+            if isinstance(orders, list):
+                for order in orders:
+                    if isinstance(order, dict) and order.get("id") == order_id:
+                        return normalize_episode_order(order.get("kind"))
+        return None
 
     async def get_live_sessions(self) -> PlaybackSnapshot:
         active: list[tuple[str, str | None]] = []
