@@ -29,6 +29,9 @@ watch history, manual watched marks, and favorites. Reviewed deletion requires
 a compatible Arr or filesystem workflow. Silo's native API can rescan a path
 after removal.
 
+See [Silo support in Reclaimerr](../usage/silo.md) for cleanup requirements and
+the features that depend on Silo's API.
+
 ## Sonarr versions and episode ordering
 
 Reclaimerr uses Sonarr's `/api/v3` API for Sonarr v3, v4, and the v5 beta. Sonarr v5 retains this API but marks it deprecated. Read-only checks against v5.0.0.2569 verified series, episode inventory, files, and import dates; mutation contracts are covered by offline tests rather than live deletion tests.
