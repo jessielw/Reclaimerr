@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Literal
@@ -238,8 +239,16 @@ class SiloService(SiloCollectionClient):
         (libraries, items), watch = await asyncio.gather(
             self._inventory("tvshows", included_libraries), self._watch_by_item()
         )
-        episodes: dict[tuple[str, str], dict[int, list[AggregatedEpisodeData]]] = (
-            defaultdict(lambda: defaultdict(list))
+        ranges = await self.get_file_ranges(
+            {
+                item.content_id
+                for item in items
+                if item.type == "episode"
+                and any(file.library_id in libraries for file in item.versions)
+            }
+        )
+        episodes: dict[tuple[str, str], dict[int, dict[int, AggregatedEpisodeData]]] = (
+            defaultdict(lambda: defaultdict(dict))
         )
         for item in items:
             if (
@@ -276,18 +285,36 @@ class SiloService(SiloCollectionClient):
                     )
             plays = watch.get(item.content_id, [])
             for library_id, versions in versions_by_library.items():
-                episodes[item.series_id, library_id][item.season_number].append(
-                    AggregatedEpisodeData(
-                        episode_number=item.episode_number,
-                        view_count=sum(p.play_count for p in plays),
-                        name=item.title or None,
-                        last_viewed_at=_latest_play(plays),
-                        added_at=item.added_at,
-                        size=sum(v.size for v in versions),
-                        path=versions[0].path,
-                        versions=tuple(versions),
+                season = episodes[item.series_id, library_id][item.season_number]
+                for version in versions:
+                    if version.service_media_id not in ranges:
+                        raise ValueError(
+                            "Silo did not expose a catalog episode file in its version list"
+                        )
+                    start, end = ranges[version.service_media_id] or (
+                        item.episode_number,
+                        item.episode_number,
                     )
-                )
+                    for episode_number in range(start, end + 1):
+                        episode = season.get(episode_number) or AggregatedEpisodeData(
+                            episode_number=episode_number, view_count=0
+                        )
+                        if episode_number == item.episode_number:
+                            episode = replace(
+                                episode,
+                                view_count=sum(p.play_count for p in plays),
+                                name=item.title or None,
+                                last_viewed_at=_latest_play(plays),
+                            )
+                        by_id = {v.service_media_id: v for v in episode.versions}
+                        by_id.setdefault(version.service_media_id, version)
+                        season[episode_number] = replace(
+                            episode,
+                            added_at=item.added_at,
+                            size=sum(v.size for v in by_id.values()),
+                            path=episode.path or version.path,
+                            versions=tuple(by_id.values()),
+                        )
 
         series = []
         for item in items:
@@ -297,9 +324,10 @@ class SiloService(SiloCollectionClient):
                 if library_id not in libraries:
                     continue
                 seasons = []
-                for number, rows in sorted(
+                for number, episode_map in sorted(
                     episodes[item.content_id, library_id].items()
                 ):
+                    rows = list(episode_map.values())
                     files = {v.service_media_id: v for ep in rows for v in ep.versions}
                     paths = sorted({v.path for v in files.values() if v.path})
                     folders = {PurePosixPath(path).parent.as_posix() for path in paths}

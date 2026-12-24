@@ -7,6 +7,66 @@ from backend.services.silo import SiloClient
 from backend.services.silo_inventory import SiloService
 
 
+def test_silo_counts_a_shared_episode_file_once(monkeypatch):
+    async def run():
+        client = SiloService("test", "http://silo")
+        fields = {"added_at": "2026-12-20T00:00:00Z", "library_ids": ["1"]}
+        monkeypatch.setattr(
+            client,
+            "get_libraries",
+            AsyncMock(return_value=[{"id": "1", "name": "Shows", "type": "tvshows"}]),
+        )
+        monkeypatch.setattr(
+            client,
+            "get_catalog",
+            AsyncMock(
+                return_value=[
+                    dict(
+                        fields,
+                        content_id="show",
+                        type="series",
+                        title="Show",
+                        versions=[],
+                    ),
+                    dict(
+                        fields,
+                        content_id="one",
+                        type="episode",
+                        title="Pilot",
+                        series_id="show",
+                        season_number=1,
+                        episode_number=1,
+                        versions=[
+                            {
+                                "file_id": "file",
+                                "file_path": "/tv/Show/S01E01-E02.mkv",
+                                "library_id": "1",
+                                "file_size": 42,
+                            }
+                        ],
+                    ),
+                ]
+            ),
+        )
+        monkeypatch.setattr(client, "get_playback_history", AsyncMock(return_value=[]))
+        monkeypatch.setattr(
+            client, "get_file_ranges", AsyncMock(return_value={"file": (1, 2)})
+        )
+        try:
+            [show] = await client.get_aggregated_series(["1"])
+            [season] = show.season_data
+            assert season.episode_count == 2
+            assert [ep.episode_number for ep in season.episode_data] == [1, 2]
+            assert {ep.versions[0].service_media_id for ep in season.episode_data} == {
+                "file"
+            }
+            assert season.size == show.size == 42
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_silo_catalog_follows_cursor_after_empty_page(monkeypatch):
     async def run():
         client = SiloClient("test", "http://silo")

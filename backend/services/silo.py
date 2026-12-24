@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from asyncio import gather
 from pathlib import PurePosixPath
+from urllib.parse import quote
 
 from backend.core.utils.request import format_http_failure, service_session
 from backend.models.live_playback import LiveSession, PlaybackSnapshot
@@ -21,11 +22,19 @@ class SiloClient:
         await self.session.close()
 
     async def _get(
-        self, path: str, params: dict[str, str] | None = None
+        self,
+        path: str,
+        params: dict[str, str] | None = None,
+        *,
+        profile_id: str | None = None,
     ) -> dict[str, object]:
         response = await self.session.get(
             f"{self.api_url}/{path}",
-            headers=self._headers,
+            headers=(
+                {**self._headers, "X-Profile-Id": profile_id}
+                if profile_id is not None
+                else self._headers
+            ),
             params=params,
             timeout=self.timeout,
         )
@@ -92,6 +101,63 @@ class SiloClient:
 
     async def get_playback_history(self) -> list[dict[str, object]]:
         return await self._list("admin/playback-history")
+
+    async def get_file_ranges(
+        self, item_ids: set[str]
+    ) -> dict[str, tuple[int, int] | None]:
+        """Resolve the covered episode numbers by each file's native ID."""
+        if not item_ids:
+            return {}
+        profiles = (await self._get("profiles")).get("items")
+        if not isinstance(profiles, list):
+            raise ValueError("Silo returned an invalid profile list")
+        profile = next(
+            (
+                row
+                for row in profiles
+                if isinstance(row, dict) and row.get("is_primary") is True
+            ),
+            profiles[0] if len(profiles) == 1 else None,
+        )
+        if not isinstance(profile, dict) or not isinstance(profile.get("id"), str):
+            raise ValueError(
+                "The Silo administrator needs a primary profile to read file versions"
+            )
+        ranges: dict[str, tuple[int, int] | None] = {}
+        ids = sorted(item_ids)
+        for index in range(0, len(ids), 8):
+            results = await gather(
+                *(
+                    self._get(
+                        f"catalog/items/{quote(item_id, safe='')}/versions",
+                        profile_id=profile["id"],
+                    )
+                    for item_id in ids[index : index + 8]
+                )
+            )
+            for result in results:
+                rows = result.get("items")
+                if not isinstance(rows, list):
+                    raise ValueError("Silo returned an invalid version list")
+                for row in rows:
+                    if not isinstance(row, dict) or not isinstance(
+                        row.get("file_id"), str
+                    ):
+                        raise ValueError("Silo returned a version without a file ID")
+                    start = row.get("multi_episode_start")
+                    end = row.get("multi_episode_end")
+                    if start is None and end is None:
+                        ranges.setdefault(row["file_id"], None)
+                        continue
+                    if (
+                        type(start) is not int
+                        or type(end) is not int
+                        or start < 0
+                        or not 0 <= end - start < 1000
+                    ):
+                        raise ValueError("Silo returned an invalid multi-episode range")
+                    ranges[row["file_id"]] = (start, end)
+        return ranges
 
     async def get_live_sessions(self) -> PlaybackSnapshot:
         active: list[tuple[str, str | None]] = []
