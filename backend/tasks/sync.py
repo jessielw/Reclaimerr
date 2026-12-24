@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.logger import LOG
 from backend.core.protection_scope import detach_movie_version_references
-from backend.core.service_manager import service_manager
+from backend.core.service_manager import MediaServerClient, service_manager
 from backend.core.task_tracking import track_task_execution
 from backend.core.tmdb import AsyncTMDBClient
 from backend.core.utils.datetime_utils import ensure_utc
@@ -54,16 +54,13 @@ from backend.models.media import (
 from backend.models.services.radarr import RadarrMovie
 from backend.models.services.sonarr import SonarrSeries
 from backend.services.admin_notices import reconcile_stale_library_notice
-from backend.services.emby import EmbyService
 from backend.services.episode_ordering import EpisodeOrderingSnapshot, ordering_error
-from backend.services.jellyfin import JellyfinService
 from backend.services.media_favorites_cache import media_favorites_snapshot_cache
 from backend.services.media_watch_snapshot_cache import media_watch_snapshot_cache
 from backend.services.playback_history import (
     PlaybackRefreshResult,
     refresh_playback_history,
 )
-from backend.services.plex import PlexService
 from backend.services.watch_identity import refresh_watch_user_aliases
 from backend.user_types import MEDIA_SERVERS, MediaServerType
 
@@ -528,13 +525,13 @@ async def _mark_service_config_synced(service_config_id: int) -> None:
 
 async def _get_media_service_instance(
     config: ServiceConfig,
-) -> JellyfinService | EmbyService | PlexService | None:
+) -> MediaServerClient | None:
     """Return the initialized media service client for a specific ServiceConfig row."""
     service_instance = service_manager.get_media_server(config.service_type, config.id)
     if not service_instance:
         LOG.error(f"Service {config.service_type} (config {config.id}) not initialized")
         return None
-    if not isinstance(service_instance, (JellyfinService, EmbyService, PlexService)):
+    if not isinstance(service_instance, MediaServerClient):
         LOG.error(f"Service {config.service_type} is not a media server")
         return None
     return service_instance

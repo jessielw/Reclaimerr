@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from backend.core.utils.request import service_session
+from backend.core.utils.request import format_http_failure, service_session
 from backend.models.live_playback import LiveSession, PlaybackSnapshot
+from backend.models.services.health import HealthResult
 
 
 class SiloClient:
@@ -57,6 +58,20 @@ class SiloClient:
 
     async def get_catalog_capabilities(self) -> dict[str, object]:
         return await self._get("admin/catalog/capabilities")
+
+    async def health(self) -> HealthResult:
+        try:
+            capabilities = await self.get_catalog_capabilities()
+            if capabilities.get("item_file_paths") is not True:
+                return HealthResult.failed(
+                    "Silo must expose catalog file paths to this API key."
+                )
+            await self.get_libraries()
+            await self.get_live_sessions()
+        except Exception as exc:
+            message = format_http_failure(action="Silo connection check", exception=exc)
+            return HealthResult.failed(message)
+        return HealthResult.healthy()
 
     async def get_catalog(self, **filters: str) -> list[dict[str, object]]:
         return await self._list(
