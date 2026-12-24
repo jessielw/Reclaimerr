@@ -18,6 +18,10 @@ a primary profile. Select movie and TV libraries after the first library sync.
 If the containers see the media at different paths, set a path mapping for the
 Silo connection.
 
+Silo accounts with an enabled password can sign in using **Media** authentication.
+Administrators can import Silo accounts from the media-user import dialog. Silo
+household profiles remain distinct in recorded playback.
+
 Reclaimerr reads Silo's recorded playback, protects live sessions, and manages
 Leaving Soon collections through the native API. Automatic cleanup pauses
 when Silo is the main server because its server-wide playback log omits imported
