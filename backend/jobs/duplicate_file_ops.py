@@ -10,6 +10,7 @@ the Arr entry or add an import exclusion. Per file the route is:
    sits in the Arr's folder, where the follow-up rescan picks it up; otherwise
    the Arr would see the item as missing and download it again;
 2. otherwise the main media server, when media server fallback is enabled.
+   Silo verifies the catalog file and removes only the mapped local file.
 
 Upgrade leftovers (Radarr download-folder copies of replaced files) ride the same
 job but are removed straight from disk: no Arr or media server tracks them.
@@ -21,6 +22,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial, wraps
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 from uuid import uuid4
 
@@ -41,6 +43,7 @@ from backend.core.protection_scope import detach_movie_version_references
 from backend.core.service_manager import service_manager
 from backend.core.utils.filesystem import (
     mapped_path_variants,
+    normalize_fpath,
     paths_equivalent,
     resolve_path,
     sibling_cleanup,
@@ -61,6 +64,7 @@ from backend.database.models import (
     Season,
     Series,
     SeriesArrRef,
+    ServiceConfig,
     UpgradeLeftover,
 )
 from backend.enums import BackgroundJobPriority, BackgroundJobType, MediaType, Service
@@ -91,6 +95,7 @@ from backend.services.playback_guard import (
 )
 from backend.services.radarr import RadarrClient
 from backend.services.scheduled_deletions import blocking_file_paths
+from backend.services.silo import SiloClient
 from backend.services.sonarr import SonarrClient
 from backend.services.support_history import persist_operation_details
 from backend.services.upgrade_leftovers import (
@@ -439,11 +444,119 @@ async def _media_server_delete(
         raise DuplicateActionError(
             f"File belongs to {f.service.value}, main media server is {main_type.value}"
         )
+    if isinstance(main, SiloClient):
+        return main_type, await _delete_local_silo_duplicate(
+            main, f, pairs, kept, mappings
+        )
     # Plex removes the one Media entry; Jellyfin/Emby remove the item, which the
     # manual-review check guarantees holds only this file.
     for item_id, media_id in sorted(pairs):
         await main.delete_movie_version(item_id, media_id)
     return main_type, await _cleanup_sidecars(f, kept, mappings)
+
+
+async def _delete_local_silo_duplicate(
+    client: SiloClient,
+    file: DuplicateFile,
+    pairs: set[tuple[str, str]],
+    kept: Sequence[DuplicateFile],
+    mappings: list[dict[str, Any]],
+) -> Path:
+    if not file.path or not pairs:
+        raise DuplicateActionError(
+            "The selected Silo catalog file is no longer identifiable"
+        )
+    expected = normalize_fpath(file.path)
+    episode_ids = set()
+    for item_id in sorted({item_id for item_id, _ in pairs}):
+        rows = [
+            row
+            for row in await client.get_catalog(content_ids=item_id)
+            if row.get("content_id") == item_id
+        ]
+        if any(row.get("type") == "episode" for row in rows):
+            episode_ids.add(item_id)
+        confirmed = {
+            (item_id, version.get("file_id"))
+            for row in rows
+            if isinstance(row.get("versions"), list)
+            for version in row["versions"]
+            if isinstance(version, dict)
+            and isinstance(version.get("file_path"), str)
+            and normalize_fpath(version["file_path"]) == expected
+            and version.get("file_size") == file.size
+        }
+        if not {pair for pair in pairs if pair[0] == item_id} <= confirmed:
+            raise DuplicateActionError(
+                "The selected Silo catalog file changed. Refresh and try again."
+            )
+    if episode_ids:
+        ranges = await client.get_file_ranges(episode_ids)
+        for item_id, file_id in pairs:
+            span = ranges.get(file_id)
+            if item_id in episode_ids and (
+                file_id not in ranges or (span is not None and span[0] != span[1])
+            ):
+                raise DuplicateActionError(
+                    "Silo could not confirm the file belongs to just one episode"
+                )
+
+    async with async_db() as db:
+        config_id = await db.scalar(
+            select(ServiceConfig.id).where(
+                ServiceConfig.service_type == Service.SILO,
+                ServiceConfig.is_main.is_(True),
+                ServiceConfig.enabled.is_(True),
+            )
+        )
+    if (
+        config_id is None
+        or service_manager.get_media_server(Service.SILO, config_id) is not client
+    ):
+        raise DuplicateActionError(
+            "The main Silo connection changed. Refresh and try again."
+        )
+    source = resolve_path(file.path, mappings, Service.SILO.value, config_id)
+    if source is None:
+        raise DuplicateActionError(
+            "Silo duplicate cleanup requires access to the selected file on disk"
+        )
+    before = source.lstat()
+    if not S_ISREG(before.st_mode) or before.st_size != file.size:
+        raise DuplicateActionError(
+            "The local file differs from the selected Silo version"
+        )
+
+    await playback_checkpoint(path=str(source))
+    if source.lstat() != before:
+        raise DuplicateActionError(
+            "The selected file changed during the playback check"
+        )
+    for other in kept:
+        local = resolve_path(
+            other.path, mappings, other.service.value, config_id, warn_missing=False
+        )
+        if local is None:
+            continue
+        try:
+            remaining = local.lstat()
+        except FileNotFoundError:
+            continue
+        if (
+            S_ISREG(remaining.st_mode)
+            and remaining.st_size == other.size
+            and (remaining.st_dev, remaining.st_ino) != (before.st_dev, before.st_ino)
+        ):
+            break
+    else:
+        raise DuplicateActionError(
+            "Silo duplicate cleanup requires a distinct copy to keep on disk"
+        )
+
+    with operation_step("remove_source", path=source, subject="file"):
+        source.unlink()
+    playback_step_completed("Removed file " + str(source))
+    return source
 
 
 async def _delete_movie_file(
@@ -550,14 +663,15 @@ async def _delete_movie_file(
         )
         await db.commit()
 
-    if routed:
+    if routed or via is Service.SILO:
         await _reconcile_media_server_after_delete(
             item_id=None,
             paths=[f.path],
             allow_delete_item=False,
             context=f"duplicate delete '{title}'",
         )
-        await _best_effort_radarr_rescan(routed, context="duplicate delete")
+        if routed:
+            await _best_effort_radarr_rescan(routed, context="duplicate delete")
     await _dispatch_reclaim_event(
         action="deleted",
         media_type=MediaType.MOVIE,
@@ -689,14 +803,15 @@ async def _delete_episode_file(
         )
         await db.commit()
 
-    if routed:
+    if routed or via is Service.SILO:
         await _reconcile_media_server_after_delete(
             item_id=None,
             paths=[f.path],
             allow_delete_item=False,
             context=f"duplicate delete {label}",
         )
-        await _best_effort_sonarr_refresh(routed, context="duplicate delete")
+        if routed:
+            await _best_effort_sonarr_refresh(routed, context="duplicate delete")
     await _dispatch_reclaim_event(
         action="deleted",
         media_type=MediaType.SERIES,
