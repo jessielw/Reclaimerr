@@ -3,18 +3,28 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from backend.enums import MediaType
 from backend.services.silo import SiloClient
 from backend.services.silo_inventory import SiloService
 
 
-def test_silo_counts_a_shared_episode_file_once(monkeypatch):
+@pytest.mark.parametrize("library_type", ["series", "tvshows", " TV ", "show"])
+def test_silo_counts_a_shared_episode_file_once(monkeypatch, library_type):
     async def run():
         client = SiloService("test", "http://silo")
         fields = {"added_at": "2026-12-20T00:00:00Z", "library_ids": ["1"]}
         monkeypatch.setattr(
             client,
-            "get_libraries",
-            AsyncMock(return_value=[{"id": "1", "name": "Shows", "type": "tvshows"}]),
+            "_get",
+            AsyncMock(
+                return_value={
+                    "items": [
+                        {"id": "1", "name": "Shows", "type": library_type},
+                        {"id": "2", "name": "Movies", "type": "movies"},
+                        {"id": "3", "name": "Books", "type": "audiobooks"},
+                    ]
+                }
+            ),
         )
         monkeypatch.setattr(
             client,
@@ -53,6 +63,9 @@ def test_silo_counts_a_shared_episode_file_once(monkeypatch):
             client, "get_file_ranges", AsyncMock(return_value={"file": (1, 2)})
         )
         try:
+            assert await client.get_series_libraries() == [{"id": "1", "name": "Shows"}]
+            assert await client.get_movie_libraries() == [{"id": "2", "name": "Movies"}]
+            assert not await client.is_inventory_empty(MediaType.SERIES, ["1"])
             [show] = await client.get_aggregated_series(["1"])
             [season] = show.season_data
             assert season.episode_count == 2

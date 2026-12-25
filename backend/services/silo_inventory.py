@@ -31,6 +31,12 @@ from backend.models.media import (
 
 from .silo_collections import SiloCollectionClient
 
+# Silo returns the stored type, which can use the aliases its scanner accepts.
+_LIBRARY_TYPES = {
+    "movies": {"movies", "movie"},
+    "series": {"series", "tv", "show", "tvshows"},
+}
+
 
 class _Library(BaseModel):
     id: str
@@ -105,8 +111,13 @@ class SiloService(SiloCollectionClient):
     service_type = Service.SILO
 
     async def _libraries(self, kind: str) -> list[_Library]:
+        accepted_types = _LIBRARY_TYPES[kind]
         libraries = [_Library.model_validate(row) for row in await self.get_libraries()]
-        return [library for library in libraries if library.type == kind]
+        return [
+            library
+            for library in libraries
+            if library.type.strip().lower() in accepted_types
+        ]
 
     async def get_movie_libraries(self) -> list[dict[str, str]]:
         return [
@@ -115,7 +126,7 @@ class SiloService(SiloCollectionClient):
 
     async def get_series_libraries(self) -> list[dict[str, str]]:
         return [
-            {"id": lib.id, "name": lib.name} for lib in await self._libraries("tvshows")
+            {"id": lib.id, "name": lib.name} for lib in await self._libraries("series")
         ]
 
     async def _inventory(
@@ -140,7 +151,7 @@ class SiloService(SiloCollectionClient):
     async def is_inventory_empty(
         self, media_type: MediaType, included_libraries: list[str] | None = None
     ) -> bool:
-        kind = "movies" if media_type is MediaType.MOVIE else "tvshows"
+        kind = "movies" if media_type is MediaType.MOVIE else "series"
         _, items = await self._inventory(kind, included_libraries)
         return not items
 
@@ -237,7 +248,7 @@ class SiloService(SiloCollectionClient):
         self, included_libraries: list[str] | None = None
     ) -> list[AggregatedSeriesData]:
         (libraries, items), watch = await asyncio.gather(
-            self._inventory("tvshows", included_libraries), self._watch_by_item()
+            self._inventory("series", included_libraries), self._watch_by_item()
         )
         ranges = await self.get_file_ranges(
             {
