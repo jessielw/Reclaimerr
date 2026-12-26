@@ -1,6 +1,6 @@
 # Release Process
 
-Reclaimerr does not have a fully automated release pipeline in-repo. Treat releases as a deliberate maintainer action with a short checklist.
+Push a version tag to build the release in GitHub Actions. Review and publish the draft from the repository's Releases page.
 
 ## Before a Release
 
@@ -11,11 +11,10 @@ Reclaimerr does not have a fully automated release pipeline in-repo. Treat relea
 
 ## Release Sequence
 
-1. Merge the release-ready changes to the target branch.
-2. Run `scripts/bump_version.py` and update `CHANGELOG.md`.
-3. Run validation locally.
-4. Commit and push, then publish the GitHub release with a new tag (`X.Y.Z` or `X.Y.Z-beta.N`). Leave the release description empty.
-5. The tag push starts the Docker and desktop builds. The `Release Notes` workflow fills the description (see below).
+1. Merge the validated version bump and changelog into the release branch.
+2. Tag that commit with `git tag X.Y.Z` (or `X.Y.Z-beta.N`) and push the tag with `git push origin X.Y.Z`, using the same version in both commands.
+3. Wait for the `Release` workflow to finish. It pushes the Docker image to GHCR and creates a draft after the Docker and all desktop builds succeed.
+4. Review the draft's notes and desktop ZIPs, then publish it on GitHub. Publication starts the docs deployment.
 
 ## Versioning Notes
 
@@ -23,17 +22,16 @@ Reclaimerr does not have a fully automated release pipeline in-repo. Treat relea
 - `frontend/package.json` is the frontend version source. `frontend/src/lib/version.ts` reads it.
 - The release notes endpoint reads `CHANGELOG.md` from the runtime environment.
 
-## Release Notes Workflow
+## Draft Release
 
-`.github/workflows/release-notes.yml` runs when a release is published:
+The `Release` workflow reads `CHANGELOG.md` from the tagged commit:
 
 - Stable tags (`0.6.2`) use the matching `## [0.6.2]` section of `CHANGELOG.md`.
-- Prerelease tags (`0.6.2-beta.1`) use the `## [Unreleased]` section.
+- Prerelease tags (`0.6.2-beta.1`) use the `## [Unreleased]` section and mark the draft as a prerelease.
 - GitHub's generated "What's Changed" and "Full Changelog" are appended below the changelog entries.
-- The description starts with `# Wait to grab - release is building (until this is removed)`. The workflow removes that line once both `Docker Build` and `Desktop Build` succeed for the tag. If a build fails, the line stays.
-- If the changelog section is missing or empty, the description says so. Edit it by hand.
-- A release that already has a description is left alone.
-- The workflow reads `CHANGELOG.md` from the tagged commit, so commit the changelog before tagging.
+- If the changelog section is missing or empty, the draft flags it for review.
+- A rerun refreshes desktop ZIPs on an existing draft and preserves its notes.
+- Stable tags update the Docker `latest` and `X.Y` tags during the build. Prereleases get their version-specific tag.
 
 ## After the Release
 
