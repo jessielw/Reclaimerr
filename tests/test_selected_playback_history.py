@@ -78,6 +78,13 @@ def admin_user() -> User:
 
 
 class ProviderSelectionTests(unittest.TestCase):
+    def test_silo_defaults_to_its_native_recorded_history(self) -> None:
+        server = config(1, Service.SILO, main=True)
+        source = resolve_history_sources([server])[server.id]
+        self.assertEqual(source.provider, Service.SILO)
+        self.assertEqual(source.provider_config_id, server.id)
+        self.assertIsNone(source.error)
+
     def test_precedence_is_per_server_and_explicit_preference_wins(self) -> None:
         first = config(1, Service.PLEX, main=True)
         second = config(2, Service.PLEX)

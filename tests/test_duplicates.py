@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -47,6 +49,7 @@ from backend.services.duplicates import (
     normalize_keeper_priority,
     plan_duplicate_delete,
 )
+from backend.services.silo import SiloClient
 from backend.tasks.sync import _sync_episode_versions
 
 
@@ -1017,3 +1020,98 @@ def test_delete_refuses_when_no_kept_file_exists(tmp_path) -> None:
         check([gone, present], [gone], [])
     check([gone, present], [present], [])
     check([gone, file(tmp_path / "x.mkv")], [gone], [])  # nothing verifiable
+
+
+@pytest.mark.parametrize(
+    "unchanged_catalog, has_keeper, shared_episode",
+    [
+        (True, True, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, True),
+    ],
+)
+def test_silo_local_duplicate_requires_current_source_and_distinct_keeper(
+    monkeypatch, tmp_path, unchanged_catalog, has_keeper, shared_episode
+) -> None:
+    async def run():
+        engine, sm = await _make_session()
+        client = SiloClient("test", "http://silo")
+        try:
+            async with sm() as db:
+                config = ServiceConfig(
+                    service_type=Service.SILO,
+                    name="Silo",
+                    base_url="http://silo",
+                    api_key="test",
+                    enabled=True,
+                    is_main=True,
+                )
+                db.add(config)
+                await db.commit()
+                await db.refresh(config)
+            source = tmp_path / "source.mkv"
+            keeper = tmp_path / "keeper.mkv"
+            source.write_bytes(b"remove")
+            if has_keeper:
+                keeper.write_bytes(b"keep")
+            source_file = SimpleNamespace(
+                path="/movies/source.mkv", size=6, service=Service.SILO
+            )
+            other = SimpleNamespace(
+                path="/movies/keeper.mkv", size=4, service=Service.SILO
+            )
+            monkeypatch.setattr(duplicate_file_ops, "async_db", sm)
+            monkeypatch.setattr(
+                duplicate_file_ops.service_manager,
+                "get_media_server",
+                lambda service, config_id: client if config_id == config.id else None,
+            )
+            monkeypatch.setattr(duplicate_file_ops, "playback_checkpoint", AsyncMock())
+            monkeypatch.setattr(
+                client,
+                "get_catalog",
+                AsyncMock(
+                    return_value=[
+                        {
+                            "content_id": "title",
+                            "type": "episode" if shared_episode else "movie",
+                            "versions": [
+                                {
+                                    "file_id": "old",
+                                    "file_path": source_file.path,
+                                    "file_size": 6 if unchanged_catalog else 100,
+                                }
+                            ],
+                        }
+                    ]
+                ),
+            )
+            monkeypatch.setattr(
+                client, "get_file_ranges", AsyncMock(return_value={"old": (1, 2)})
+            )
+            mappings = [
+                {
+                    "source_prefix": "/movies",
+                    "local_prefix": str(tmp_path),
+                    "service_config_id": config.id,
+                }
+            ]
+            if unchanged_catalog and has_keeper and not shared_episode:
+                removed = await duplicate_file_ops._delete_local_silo_duplicate(
+                    client, source_file, {("title", "old")}, [other], mappings
+                )
+                assert removed == source
+                assert not source.exists()
+                assert keeper.read_bytes() == b"keep"
+            else:
+                with pytest.raises(DuplicateActionError):
+                    await duplicate_file_ops._delete_local_silo_duplicate(
+                        client, source_file, {("title", "old")}, [other], mappings
+                    )
+                assert source.read_bytes() == b"remove"
+        finally:
+            await client.close()
+            await engine.dispose()
+
+    asyncio.run(run())

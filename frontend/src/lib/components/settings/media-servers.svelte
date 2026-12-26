@@ -64,18 +64,21 @@
     jellyfin: JellyfinSVG,
     emby: EmbySVG,
     plex: PlexSVG,
+    silo: Server,
   };
 
   const SERVER_LABELS: Record<ServerKey, string> = {
     jellyfin: "Jellyfin",
     emby: "Emby",
     plex: "Plex",
+    silo: "Silo",
   };
 
   const SERVER_URL_PLACEHOLDERS: Record<ServerKey, string> = {
     jellyfin: "e.g. http://localhost:8096",
     emby: "e.g. http://localhost:8096",
     plex: "e.g. http://localhost:32400",
+    silo: "e.g. http://localhost:8090",
   };
 
   const apiKeyLabelFor = (serverKey: ServerKey): string =>

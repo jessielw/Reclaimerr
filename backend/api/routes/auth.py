@@ -81,6 +81,7 @@ from backend.services.media_auth import (
     PlexAuthFlowMode,
     authenticate_emby_family_credentials,
     authenticate_plex_token,
+    authenticate_silo_credentials,
     exchange_plex_pin_for_token,
     get_media_auth_provider,
     list_media_auth_providers,
@@ -880,14 +881,19 @@ async def media_login(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Selected provider requires browser redirect sign-in",
         )
-    if provider.service_type not in (Service.JELLYFIN, Service.EMBY):
+    if provider.service_type not in (Service.JELLYFIN, Service.EMBY, Service.SILO):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Selected provider does not support credentials sign-in",
         )
 
     try:
-        identity = await authenticate_emby_family_credentials(
+        authenticate = (
+            authenticate_silo_credentials
+            if provider.service_type is Service.SILO
+            else authenticate_emby_family_credentials
+        )
+        identity = await authenticate(
             provider=provider,
             username=body.username,
             password=body.password,

@@ -96,6 +96,10 @@ async def _apply_service_runtime_state(data: ServiceConfigUpdate) -> None:
         await service_manager.initialize_plex(
             data.base_url, data.api_key or "", data.is_main, data.id
         )
+    elif data.service_type is Service.SILO:
+        await service_manager.initialize_silo(
+            data.base_url, data.api_key or "", data.is_main, data.id
+        )
     elif data.service_type is Service.RADARR:
         timeout = int((data.extra_settings or {}).get("timeout", 300))
         await service_manager.initialize_radarr(
@@ -131,6 +135,8 @@ async def _clear_service_runtime(service_type: Service, config_id: int | None) -
         await service_manager.clear_emby(config_id)
     elif service_type is Service.PLEX:
         await service_manager.clear_plex(config_id)
+    elif service_type is Service.SILO:
+        await service_manager.clear_silo(config_id)
     elif service_type is Service.RADARR:
         await service_manager.clear_radarr(config_id)
     elif service_type is Service.SONARR:

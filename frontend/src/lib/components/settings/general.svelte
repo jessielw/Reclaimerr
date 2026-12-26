@@ -138,7 +138,7 @@
   >("unmonitor");
   let pathSuggestions = $state<string[]>([]);
   let pathMappingScopes = $state<PathMappingScope[]>([]);
-  const serviceTypeOptions = ["plex", "jellyfin", "emby", "radarr", "sonarr"];
+  const serviceTypeOptions = ["plex", "jellyfin", "emby", "silo", "radarr", "sonarr"];
 
   // number inputs bind as number|null once edited, so don't assume a string
   const parseOptionalSeconds = (

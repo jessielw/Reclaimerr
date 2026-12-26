@@ -241,36 +241,44 @@
         />
       </div>
 
-      <div class="space-y-2">
-        <Label for="history-provider">Playback history provider</Label>
-        <select
-          id="history-provider"
-          bind:value={historyProvider}
-          class="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-        >
-          <option value="automatic">Automatic</option>
-          <option value="tracearr">Tracearr</option>
-          {#if serverKey === "plex"}
-            <option value="tautulli">Tautulli</option>
-          {:else}
-            <option value="playback_reporting">Playback Reporting</option>
-          {/if}
-        </select>
+      {#if serverKey === "silo"}
         <p class="text-xs text-muted-foreground">
-          Automatic prefers a configured Tracearr binding, otherwise
-          {serverKey === "plex" ? "Tautulli" : "Playback Reporting"}. A failed
-          or empty source never switches providers.
+          Use an unscoped Silo administrator API key and the native server URL.
+          Previews use recorded playback. Automatic cleanup is paused when Silo
+          is the main server. Reviewed library cleanup uses Radarr or Sonarr.
         </p>
-        {#if existing?.config.historySource && historyProvider === (existing.config.extraSettings?.playback_history_provider ?? "automatic")}
+      {:else}
+        <div class="space-y-2">
+          <Label for="history-provider">Playback history provider</Label>
+          <select
+            id="history-provider"
+            bind:value={historyProvider}
+            class="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+          >
+            <option value="automatic">Automatic</option>
+            <option value="tracearr">Tracearr</option>
+            {#if serverKey === "plex"}
+              <option value="tautulli">Tautulli</option>
+            {:else}
+              <option value="playback_reporting">Playback Reporting</option>
+            {/if}
+          </select>
           <p class="text-xs text-muted-foreground">
-            {existing.config.historySource.error ??
-              "Selected source: " +
-                (HISTORY_PROVIDER_LABELS[
-                  existing.config.historySource.provider ?? ""
-                ] ?? "none")}
+            Automatic prefers a configured Tracearr binding, otherwise
+            {serverKey === "plex" ? "Tautulli" : "Playback Reporting"}. A failed
+            or empty source never switches providers.
           </p>
-        {/if}
-      </div>
+          {#if existing?.config.historySource && historyProvider === (existing.config.extraSettings?.playback_history_provider ?? "automatic")}
+            <p class="text-xs text-muted-foreground">
+              {existing.config.historySource.error ??
+                "Selected source: " +
+                  (HISTORY_PROVIDER_LABELS[
+                    existing.config.historySource.provider ?? ""
+                  ] ?? "none")}
+            </p>
+          {/if}
+        </div>
+      {/if}
 
       <div class="flex items-center justify-between rounded-md border p-3">
         <div class="pr-3">

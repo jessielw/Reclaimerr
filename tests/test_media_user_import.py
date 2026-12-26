@@ -11,8 +11,8 @@ from pydantic import ValidationError
 from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from backend.api.routes.account import router as account_router
 from backend.api.routes.account import link_media_identity, unlink_media_identity
+from backend.api.routes.account import router as account_router
 from backend.api.routes.v1 import router as api_router
 from backend.core.api_tokens import ApiPrincipal, get_api_principal
 from backend.core.auth import get_current_user
@@ -602,6 +602,29 @@ def test_provider_discovery_keeps_metadata_and_disabled_status(monkeypatch, serv
     sources = asyncio.run(imports.discover_import_users(provider, "api-secret"))
     assert sources[0].identity.email.lower() == "viewer@example.com"
     assert sources[1].identity.email is None and sources[1].skip_reason
+
+
+def test_silo_discovery_preserves_account_identity_and_disabled_state(monkeypatch):
+    provider = MediaAuthProvider(
+        1, Service.SILO, "silo", "https://media.example.com", "credentials"
+    )
+    rows = [
+        {
+            "id": "1",
+            "username": "viewer",
+            "email": "viewer@example.com",
+            "enabled": True,
+        },
+        {"id": "2", "username": "off", "email": "off@example.com", "enabled": False},
+    ]
+    monkeypatch.setattr(
+        imports.SiloClient, "get_accounts", AsyncMock(return_value=rows)
+    )
+    sources = asyncio.run(imports.discover_import_users(provider, "test-key"))
+    assert [source.identity.source_user_id for source in sources] == ["1", "2"]
+    assert sources[0].identity.username == "viewer"
+    assert sources[0].skip_reason is None
+    assert sources[1].skip_reason == "Media server user is disabled"
 
 
 def test_plex_discovery_filters_machine_and_managed_profiles_and_includes_owner(

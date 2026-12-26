@@ -114,6 +114,19 @@ async def load_enabled_services() -> None:
                     ),
                 )
             )
+        elif config.service_type is Service.SILO:
+            pending.append(
+                (
+                    "Silo",
+                    partial(
+                        service_manager.initialize_silo,
+                        config.base_url,
+                        api_key,
+                        config.is_main,
+                        config.id,
+                    ),
+                )
+            )
         elif config.service_type is Service.RADARR:
             timeout = int((config.extra_settings or {}).get("timeout", 300))
             pending.append(
