@@ -57,6 +57,7 @@
     leaving_soon_enabled: false,
     leaving_soon_movie_collection_title: "Leaving Soon [Movies]",
     leaving_soon_series_collection_title: "Leaving Soon [Series]",
+    leaving_soon_collection_membership: "all_candidates",
     leaving_soon_collection_sort: "default",
     leaving_soon_visible_on_recommended: false,
     leaving_soon_visible_on_home: false,

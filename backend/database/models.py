@@ -26,6 +26,7 @@ from backend.enums import (
     BackgroundJobPriority,
     BackgroundJobStatus,
     BackgroundJobType,
+    LeavingSoonCollectionMembership,
     LeavingSoonCollectionSort,
     MediaType,
     ProtectionRequestStatus,
@@ -504,6 +505,11 @@ class GeneralSettings(Base):
     )
     leaving_soon_series_collection_title: Mapped[str] = mapped_column(
         String(255), default=DEFAULT_LEAVING_SOON_SERIES_TITLE
+    )
+    leaving_soon_collection_membership: Mapped[str] = mapped_column(
+        String(32),
+        default=LeavingSoonCollectionMembership.ALL_CANDIDATES.value,
+        server_default=LeavingSoonCollectionMembership.ALL_CANDIDATES.value,
     )
     # how items are ordered inside the managed collections; Plex only.
     leaving_soon_collection_sort: Mapped[str] = mapped_column(

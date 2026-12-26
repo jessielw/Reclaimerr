@@ -341,6 +341,7 @@ export interface GeneralSettings {
   leaving_soon_enabled: boolean;
   leaving_soon_movie_collection_title: string;
   leaving_soon_series_collection_title: string;
+  leaving_soon_collection_membership: LeavingSoonCollectionMembership;
   leaving_soon_collection_sort: LeavingSoonCollectionSort;
   // Plex "Visible on" hubs; home covers both own and shared users' Home
   leaving_soon_visible_on_recommended: boolean;
@@ -357,6 +358,7 @@ export interface GeneralSettings {
 
 // Plex only - Emby and Jellyfin expose no server-side collection ordering.
 // Keep in sync with backend/enums/media.py.
+export type LeavingSoonCollectionMembership = "all_candidates" | "scheduled_only";
 export type LeavingSoonCollectionSort = "default" | "alpha" | "leaving_soonest";
 
 export type ApiTokenScope =

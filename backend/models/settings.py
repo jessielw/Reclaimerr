@@ -9,6 +9,7 @@ from pydantic_core import PydanticCustomError
 
 from backend.database.models import User
 from backend.enums import (
+    LeavingSoonCollectionMembership,
     LeavingSoonCollectionSort,
     MediaType,
     NotificationChannel,
@@ -463,6 +464,9 @@ class GeneralSettingsResponse(BaseModel):
     leaving_soon_series_collection_title: str = Field(
         default=DEFAULT_LEAVING_SOON_SERIES_TITLE,
         max_length=MAX_LEAVING_SOON_TITLE_LENGTH,
+    )
+    leaving_soon_collection_membership: LeavingSoonCollectionMembership = (
+        LeavingSoonCollectionMembership.ALL_CANDIDATES
     )
     leaving_soon_collection_sort: LeavingSoonCollectionSort = (
         LeavingSoonCollectionSort.DEFAULT

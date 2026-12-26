@@ -27,6 +27,11 @@ class ProtectionRequestStatus(StrEnum):
     DENIED = auto()
 
 
+class LeavingSoonCollectionMembership(StrEnum):
+    ALL_CANDIDATES = auto()
+    SCHEDULED_ONLY = auto()
+
+
 class LeavingSoonCollectionSort(StrEnum):
     """How items are ordered inside a managed Leaving Soon collection.
 

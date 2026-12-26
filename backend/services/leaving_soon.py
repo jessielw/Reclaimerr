@@ -21,6 +21,7 @@ from backend.database.models import (
 from backend.enums import MediaType
 from backend.models.api_v1.leaving_soon import LeavingSoonItem
 from backend.models.dashboard import DashboardLeavingSoonTitle
+from backend.services.candidate_blockers import load_candidate_blockers
 from backend.services.candidate_lifecycle import candidate_scope
 from backend.services.media_server_items import MediaItemTarget, load_media_server_items
 from backend.services.reclaim_stats import (
@@ -64,6 +65,7 @@ async def _load_leaving_soon_items(
     schedules = await active_schedules(db)
     cache = await inventory_cache(db, [row.ReclaimCandidate for row in rows], schedules)
     now = datetime.now(UTC)
+    holds = await load_candidate_blockers(db, now)
     reviewed_deadlines = await pressure_review_deadlines(db, inputs.settings)
     items: list[LeavingSoonItem] = []
     for candidate, movie, version, series, season, episode in rows:
@@ -107,6 +109,8 @@ async def _load_leaving_soon_items(
             continue
         media = movie if candidate.media_type is MediaType.MOVIE else series
         if media is None:
+            continue
+        if holds.candidate_hold(candidate) or holds.overlapping(candidate):
             continue
         if await blocking_schedule(db, candidate, schedules, cache):
             continue
@@ -163,6 +167,20 @@ async def _load_leaving_soon_items(
         ):
             continue
         state, _ = await schedule_execution_state(db, schedule)
+        media_type = MediaType(target["media_type"])
+        scope = ReclaimCandidate(
+            media_type=media_type,
+            movie_id=target["media_id"] if media_type is MediaType.MOVIE else None,
+            series_id=target["media_id"] if media_type is MediaType.SERIES else None,
+            movie_version_id=target.get("movie_version_id"),
+            season_id=target.get("season_id"),
+            episode_id=target.get("episode_id"),
+            matched_rule_ids=[],
+            matched_criteria={},
+            reason="Scheduled deletion",
+        )
+        if state == "scheduled" and holds.overlapping(scope, for_auto_delete=False):
+            state = "blocked"
         # Select public fields explicitly: snapshots also contain paths and routing.
         items.append(
             LeavingSoonItem(
@@ -172,7 +190,7 @@ async def _load_leaving_soon_items(
                 candidate_id=target.get("candidate_id"),
                 scheduled_deletion_id=schedule.id,
                 delete_request_id=schedule.delete_request_id,
-                media_type=target["media_type"],
+                media_type=media_type,
                 scope=target["scope"],
                 media_id=target["media_id"],
                 movie_version_id=target.get("movie_version_id"),
@@ -252,15 +270,22 @@ async def load_leaving_soon(
     return page, len(filtered)
 
 
+async def load_scheduled_leaving_soon(db: AsyncSession) -> list[LeavingSoonItem]:
+    items, _ = await _load_leaving_soon_items(db)
+    return [
+        item
+        for item in items
+        if item.source == "candidate" or item.state == "scheduled"
+    ]
+
+
 async def load_dashboard_leaving_soon(
     db: AsyncSession, limit: int
 ) -> list[DashboardLeavingSoonTitle]:
     # Group the whole timeline so multiple scopes cannot crowd out other titles.
-    items, _ = await _load_leaving_soon_items(db)
     by_title: dict[tuple[MediaType, int], list[LeavingSoonItem]] = {}
-    for item in items:
-        if item.source == "candidate" or item.state == "scheduled":
-            by_title.setdefault((item.media_type, item.media_id), []).append(item)
+    for item in await load_scheduled_leaving_soon(db):
+        by_title.setdefault((item.media_type, item.media_id), []).append(item)
 
     titles = list(by_title.items())[:limit]
     media_by_key: dict[tuple[MediaType, int], Movie | Series] = {}
