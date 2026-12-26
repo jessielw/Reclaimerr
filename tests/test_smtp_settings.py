@@ -291,7 +291,8 @@ def test_enable_all_seeds_destinations_and_is_idempotent() -> None:
         assert len(rows) == 2
         assert all(row.url is None for row in rows)
         assert all(row.enabled for row in rows)
-        assert all(row.new_cleanup_candidates for row in rows)
+        assert all(row.request_approved for row in rows)
+        assert all(row.requester_leaving_soon for row in rows)
 
         coverage = await get_smtp_coverage(admin, session)
         assert coverage.eligible == 0
@@ -389,9 +390,12 @@ def test_enable_all_gives_admins_the_admin_only_types() -> None:
             )
         }
         assert rows[admin.id].task_failure is True
+        assert rows[admin.id].new_cleanup_candidates is True
         regular = next(row for uid, row in rows.items() if uid != admin.id)
         assert regular.task_failure is False
+        assert regular.new_cleanup_candidates is False
         assert regular.request_approved is True
+        assert regular.requester_leaving_soon is True
 
     _run(run)
 

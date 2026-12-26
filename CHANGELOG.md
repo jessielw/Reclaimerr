@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Auto-created system email destinations no longer enable **New Cleanup Candidates** by default for non-admin users. Admins still receive it by default, and any user can opt in manually.
+
 ## [0.6.31] - 2026-12-19
 
 ### Added
