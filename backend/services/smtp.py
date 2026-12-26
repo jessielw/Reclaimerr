@@ -36,10 +36,9 @@ SECURITY_DEFAULT_PORTS: dict[str, int] = {
 SECURITY_MODES = tuple(SECURITY_DEFAULT_PORTS)
 
 # What an auto-created destination opts into. These are the types a person
-# actually wants in their inbox; the noisier admin-only ones are added for
-# admins, who can still turn any of them off afterwards.
+# actually wants in their inbox; noisier scan digests and admin-only ones
+# are added for admins, and anyone can adjust their toggles afterwards.
 _DEFAULT_USER_TYPES: tuple[str, ...] = (
-    "new_cleanup_candidates",
     "request_approved",
     "request_declined",
     "admin_message",
@@ -48,6 +47,7 @@ _DEFAULT_USER_TYPES: tuple[str, ...] = (
     "requester_leaving_soon",
 )
 _DEFAULT_ADMIN_TYPES: tuple[str, ...] = (
+    "new_cleanup_candidates",
     "task_failure",
     "admin_new_delete_request",
     "admin_new_protection_request",
