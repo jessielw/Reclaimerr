@@ -476,8 +476,8 @@ async def test_exact_server_items_across_leaving_soon_requests_and_schedules(
     monkeypatch,
 ):
     async with api(monkeypatch) as (client, factory), factory() as db:
-        _, request, candidate, _ = await seed_request(db, days=3)
-        version = await db.get(MovieVersion, candidate.movie_version_id)
+        user, movie, version, _, _ = await seed(db)
+        db.add(GeneralSettings(delete_request_grace_period_days=3))
         sibling = MovieVersion(
             movie_id=version.movie_id,
             service=Service.PLEX,
@@ -545,10 +545,22 @@ async def test_exact_server_items_across_leaving_soon_requests_and_schedules(
             },
         ]
         feed = "/api/v1/leaving-soon"
+        (item,) = (await client.get(feed, headers=headers)).json()["items"]
+        assert item["source"] == "candidate"
+        assert item["media_server_items"] == expected
+
+        request = DeleteRequest(
+            media_type=MediaType.MOVIE,
+            requested_by_user_id=user.id,
+            movie_id=movie.id,
+            movie_version_id=version.id,
+            target_scope="movie_version",
+        )
+        db.add(request)
+        await db.commit()
+        assert (await client.get(feed, headers=headers)).json()["items"] == []
+
         detail = f"{REQUESTS}/{request.id}"
-        assert (await client.get(feed, headers=headers)).json()["items"][0][
-            "media_server_items"
-        ] == expected
         assert (await client.get(REQUESTS, headers=headers)).json()["items"][0][
             "media_server_items"
         ] == expected

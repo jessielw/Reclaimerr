@@ -111,7 +111,11 @@ async def load_auto_delete_inputs(
         rule_actions_by_id = {
             rule.id: rule.action
             for rule in (
-                await db.execute(select(ReclaimRule).where(ReclaimRule.id.in_(ids)))
+                await db.execute(
+                    select(ReclaimRule).where(
+                        ReclaimRule.id.in_(ids), ReclaimRule.enabled.is_(True)
+                    )
+                )
             )
             .scalars()
             .all()

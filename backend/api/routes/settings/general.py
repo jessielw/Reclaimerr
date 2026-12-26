@@ -60,6 +60,7 @@ from backend.tasks.cleanup import (
     normalize_leaving_soon_last_success_titles,
     push_leaving_soon_posters,
     push_leaving_soon_thumbs,
+    request_leaving_soon_sync,
     serialize_leaving_soon_last_success_titles,
 )
 from backend.utils.helpers import (
@@ -182,6 +183,7 @@ async def update_general_settings(
         request.leaving_soon_series_collection_title
     )
     was_leaving_soon_enabled = bool(settings.leaving_soon_enabled)
+    previous_membership = settings.leaving_soon_collection_membership
 
     # update fields
     settings.worker_poll_min_seconds = request.worker_poll_min_seconds
@@ -230,6 +232,10 @@ async def update_general_settings(
     settings.leaving_soon_enabled = request.leaving_soon_enabled
     settings.leaving_soon_movie_collection_title = current_leaving_soon_movie_title
     settings.leaving_soon_series_collection_title = current_leaving_soon_series_title
+    if "leaving_soon_collection_membership" in request.model_fields_set:
+        settings.leaving_soon_collection_membership = (
+            request.leaving_soon_collection_membership.value
+        )
     settings.leaving_soon_collection_sort = request.leaving_soon_collection_sort.value
     settings.leaving_soon_visible_on_recommended = (
         request.leaving_soon_visible_on_recommended
@@ -250,6 +256,11 @@ async def update_general_settings(
     db.add(settings)
     await db.commit()
     await db.refresh(settings)
+    if settings.leaving_soon_enabled and (
+        previous_membership != settings.leaving_soon_collection_membership
+        or not was_leaving_soon_enabled
+    ):
+        request_leaving_soon_sync()
     return GeneralSettingsResponse.model_validate(settings)
 
 

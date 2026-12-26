@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.database.models import ServiceConfig
 from backend.enums import Service
 
-MEDIA_SERVICES = {Service.PLEX, Service.JELLYFIN, Service.EMBY}
+MEDIA_SERVICES = {Service.PLEX, Service.JELLYFIN, Service.EMBY, Service.SILO}
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +94,8 @@ def resolve_history_sources(configs: list[ServiceConfig]) -> dict[int, HistorySo
                 candidates["tautulli"] = (Service.TAUTULLI, config.id, None)
         if server.service_type in {Service.JELLYFIN, Service.EMBY}:
             candidates["playback_reporting"] = (server.service_type, server.id, None)
+        if server.service_type is Service.SILO:
+            candidates["silo"] = (Service.SILO, server.id, None)
         chosen = preference if isinstance(preference, str) else "invalid"
         if chosen == "automatic":
             chosen = (
@@ -102,6 +104,8 @@ def resolve_history_sources(configs: list[ServiceConfig]) -> dict[int, HistorySo
                 else (
                     "tautulli"
                     if server.service_type == Service.PLEX
+                    else "silo"
+                    if server.service_type is Service.SILO
                     else "playback_reporting"
                 )
             )

@@ -32,6 +32,7 @@ from backend.core.utils.request import format_http_failure, summarize_error_mess
 from backend.database import async_db
 from backend.database.models import (
     Episode,
+    EpisodeVersion,
     GeneralSettings,
     Movie,
     MovieVersion,
@@ -60,8 +61,10 @@ from backend.services.playback_selection import (
     tautulli_server_id,
 )
 from backend.services.plex import PlexService, normalize_plex_history_guid
+from backend.services.silo import SiloClient
 from backend.services.tautulli import TautulliClient
 from backend.services.tracearr import TracearrClient
+from backend.user_types import MEDIA_SERVERS
 
 PLAYBACK_HISTORY_STATE_KEY = "playback_history_sync"
 PLAYBACK_MOVIE_MIN_SECONDS = 15
@@ -393,9 +396,7 @@ async def load_active_tracearr_sources(
             await db.execute(
                 select(ServiceConfig).where(
                     ServiceConfig.enabled.is_(True),
-                    ServiceConfig.service_type.in_(
-                        {Service.TRACEARR, Service.PLEX, Service.JELLYFIN, Service.EMBY}
-                    ),
+                    ServiceConfig.service_type.in_(MEDIA_SERVERS | {Service.TRACEARR}),
                 )
             )
         )
@@ -403,9 +404,7 @@ async def load_active_tracearr_sources(
         .all()
     )
     media_configs = {
-        config.id: config
-        for config in configs
-        if config.service_type in {Service.PLEX, Service.JELLYFIN, Service.EMBY}
+        config.id: config for config in configs if config.service_type in MEDIA_SERVERS
     }
     active: set[tuple[int, Service, str]] = set()
     for config in configs:
@@ -1275,6 +1274,31 @@ async def _identity_maps(
     episode_map: dict[str, list[tuple[int, int, int, int, int, int]]] = defaultdict(
         list
     )
+    if (
+        service is Service.SILO
+        and config_id is not None
+        and ownership.owns_media_rows(service, config_id)
+    ):
+        rows = await session.execute(
+            select(
+                EpisodeVersion.service_item_id,
+                Episode.id,
+                Season.id,
+                Series.id,
+                Series.tmdb_id,
+                Season.season_number,
+                Episode.episode_number,
+            )
+            .join(Episode, EpisodeVersion.episode_id == Episode.id)
+            .join(Season, Episode.season_id == Season.id)
+            .join(Series, Season.series_id == Series.id)
+            .where(EpisodeVersion.service == Service.SILO, Series.removed_at.is_(None))
+            .distinct()
+        )
+        for item_id, episode_id, season_id, series_id, tmdb_id, season, episode in rows:
+            episode_map[item_id].append(
+                (episode_id, season_id, series_id, tmdb_id, season, episode)
+            )
     if episode_column is not None:
         rows = (
             await session.execute(
@@ -1820,6 +1844,101 @@ async def _refresh_reporting_config(
     finally:
         if client is not None:
             await client.session.close()
+
+
+async def _refresh_silo_config(
+    config: ServiceConfig,
+    *,
+    movie_min_seconds: int,
+    episode_min_seconds: int,
+) -> PlaybackProviderStatus:
+    client = None
+    try:
+        client = SiloClient(_config_api_key(config), config.base_url)
+        events: list[_NormalizedEvent] = []
+        since = _last_success_from(config)
+        if since is not None:
+            since = (since - timedelta(days=1)).replace(tzinfo=UTC)
+        for row in await client.get_playback_history(since=since):
+            media_type = row.get("media_type")
+            if media_type not in ("movie", "episode"):
+                continue
+            played_at = _parse_datetime(row.get("ended_at"))
+            duration = max(0, _parse_int(row.get("played_seconds")) or 0)
+            minimum = (
+                movie_min_seconds if media_type == "movie" else episode_min_seconds
+            )
+            event_id, item_id = row.get("session_id"), row.get("media_item_id")
+            if (
+                not isinstance(event_id, str)
+                or not event_id
+                or not isinstance(item_id, str)
+                or not item_id
+                or played_at is None
+                or duration < minimum
+            ):
+                continue
+            account_id, profile_id = row.get("user_id"), row.get("profile_id")
+            username = row.get("profile_name") or row.get("username")
+            completed = row.get("completed")
+            events.append(
+                _NormalizedEvent(
+                    source_event_key=event_id,
+                    source_item_id=item_id,
+                    provider_media_type="movie" if media_type == "movie" else "episode",
+                    played_at=played_at,
+                    duration_seconds=duration,
+                    source_user_id=f"{account_id}:{profile_id}"
+                    if account_id and profile_id
+                    else None,
+                    source_username=username if isinstance(username, str) else None,
+                    completed=completed if isinstance(completed, bool) else None,
+                    season_number=_parse_int(row.get("season_number")),
+                    episode_number=_parse_int(row.get("episode_number")),
+                )
+            )
+    except Exception as exc:
+        return await _persist_unavailable_status(
+            config,
+            provider=Service.SILO,
+            observed_service=Service.SILO,
+            observed_config_id=config.id,
+            error=_provider_error_message(exc),
+        )
+    finally:
+        if client is not None:
+            await client.close()
+
+    async with async_db() as session:
+        db_config = await session.get(ServiceConfig, config.id)
+        if db_config is None:
+            raise ValueError(f"Service config {config.id} no longer exists")
+        imported = await _upsert_events(
+            session,
+            config=db_config,
+            provider=Service.SILO,
+            observed_service=Service.SILO,
+            observed_config_id=config.id,
+            events=events,
+        )
+        _set_state(
+            db_config,
+            provider=Service.SILO,
+            observed_service=Service.SILO,
+            available=True,
+            error=None,
+            imported_events=imported,
+            last_event_at=max((event.played_at for event in events), default=None),
+        )
+        await session.commit()
+    return PlaybackProviderStatus(
+        config_id=config.id,
+        provider=Service.SILO,
+        observed_service=Service.SILO,
+        observed_config_id=config.id,
+        available=True,
+        imported_events=imported,
+    )
 
 
 async def _retry_unverified_tautulli_events(
@@ -2391,6 +2510,7 @@ async def _refresh_playback_history_once(
                             [
                                 Service.JELLYFIN,
                                 Service.EMBY,
+                                Service.SILO,
                                 Service.TAUTULLI,
                                 Service.TRACEARR,
                             ]
@@ -2406,9 +2526,7 @@ async def _refresh_playback_history_once(
                 await session.execute(
                     select(ServiceConfig).where(
                         ServiceConfig.enabled.is_(True),
-                        ServiceConfig.service_type.in_(
-                            [Service.PLEX, Service.JELLYFIN, Service.EMBY]
-                        ),
+                        ServiceConfig.service_type.in_(MEDIA_SERVERS),
                     )
                 )
             )
@@ -2460,6 +2578,15 @@ async def _refresh_playback_history_once(
         if config.service_type in {Service.JELLYFIN, Service.EMBY}:
             statuses.append(
                 await _refresh_reporting_config(
+                    config,
+                    movie_min_seconds=movie_min_seconds,
+                    episode_min_seconds=episode_min_seconds,
+                )
+            )
+            refreshed = True
+        elif config.service_type is Service.SILO:
+            statuses.append(
+                await _refresh_silo_config(
                     config,
                     movie_min_seconds=movie_min_seconds,
                     episode_min_seconds=episode_min_seconds,

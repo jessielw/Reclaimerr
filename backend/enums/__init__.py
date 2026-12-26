@@ -1,6 +1,7 @@
 ﻿from .alerts import AlertLevel
 from .logging import LogLevel, LogSource
 from .media import (
+    LeavingSoonCollectionMembership,
     LeavingSoonCollectionSort,
     MediaType,
     ProtectionRequestStatus,
@@ -31,6 +32,7 @@ __all__ = [
     "Service",
     "MediaType",
     "ProtectionRequestStatus",
+    "LeavingSoonCollectionMembership",
     "LeavingSoonCollectionSort",
     # tasks
     "TaskStatus",
