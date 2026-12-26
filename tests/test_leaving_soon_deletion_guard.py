@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+import niquests
 from niquests.exceptions import HTTPError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -67,7 +68,7 @@ class LeavingSoonAdapterPruneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.removals, [("collection-1", {"remove"})])
 
     async def test_plex_prune_rebuilds_collection_without_removed_items(self) -> None:
-        class FakePlex:
+        class FakePlex(PlexService):
             def __init__(self) -> None:
                 self.deleted: list[tuple[str, str]] = []
                 self.created: list[dict[str, Any]] = []
@@ -89,7 +90,7 @@ class LeavingSoonAdapterPruneTests(unittest.IsolatedAsyncioTestCase):
                 return ["collection-1"]
 
             async def _get_collection_child_ids_ordered(
-                self, collection_id: str
+                self, collection_id: str, *, require_complete: bool = False
             ) -> list[str]:
                 return ["keep-b", "remove", "keep-a"]
 
@@ -136,6 +137,7 @@ class LeavingSoonAdapterPruneTests(unittest.IsolatedAsyncioTestCase):
                     "section_id": "movies",
                     "section_type": "movie",
                     "collection_title": "Leaving Soon [Movies]",
+                    "existing_collection_ids": ("collection-1",),
                     "item_ids": ["keep-b", "keep-a"],
                 }
             ],
@@ -683,7 +685,9 @@ class LeavingSoonPlexCollectionSortTests(unittest.IsolatedAsyncioTestCase):
     """Adapter-level coverage for the Plex-only collection sort."""
 
     @staticmethod
-    def _fake_plex(*, children: list[str] | None = None) -> Any:
+    def _fake_plex(
+        *, children: list[str] | None = None, existing: list[str] | None = None
+    ) -> Any:
         class FakeResponse:
             def __init__(self, payload: dict[str, Any] | None = None) -> None:
                 self._payload = payload or {}
@@ -699,104 +703,82 @@ class LeavingSoonPlexCollectionSortTests(unittest.IsolatedAsyncioTestCase):
                 self.posts: list[dict[str, Any]] = []
                 self.puts: list[tuple[str, dict[str, Any] | None]] = []
                 self.put_error: Exception | None = None
+                self.drop_last_item = False
+                self.created_id = "col-new"
+                self.return_created_id = True
+                self.collections = (
+                    {"col-old": existing.copy()} if existing is not None else {}
+                )
+                self.events: list[tuple[str, str]] = []
 
             async def post(self, url: str, **kwargs: Any) -> FakeResponse:
                 self.posts.append({"url": url, **kwargs})
-                return FakeResponse(
-                    {"MediaContainer": {"Metadata": [{"ratingKey": "col-new"}]}}
-                )
+                if url.endswith("/library/collections"):
+                    members = kwargs["params"]["uri"].rsplit("/", 1)[-1].split(",")
+                    self.collections[self.created_id] = children or members
+                    if self.return_created_id:
+                        return FakeResponse(
+                            {
+                                "MediaContainer": {
+                                    "Metadata": [{"ratingKey": self.created_id}]
+                                }
+                            }
+                        )
+                return FakeResponse()
 
             async def put(self, url: str, **kwargs: Any) -> FakeResponse:
                 self.puts.append((url, kwargs.get("params")))
                 if self.put_error is not None:
                     raise self.put_error
+                if url.endswith("/items"):
+                    members = kwargs["params"]["uri"].rsplit("/", 1)[-1].split(",")
+                    self.collections["col-new"].extend(
+                        members[:-1] if self.drop_last_item else members
+                    )
                 return FakeResponse()
 
-        class FakePlex:
+            async def delete(self, url: str, **kwargs: Any) -> FakeResponse:
+                collection_id = url.rsplit("/", 1)[-1]
+                self.events.append(("delete", collection_id))
+                del self.collections[collection_id]
+                return FakeResponse()
+
+        class FakePlex(PlexService):
             plex_url = "http://plex"
 
             def __init__(self) -> None:
                 self.session = FakeSession()
-                self.children = children if children is not None else []
 
-            async def _make_request(self, endpoint: str, **kwargs: Any) -> Any:
-                return {"MediaContainer": {"machineIdentifier": "machine-1"}}, 200
-
-            async def _sync_leaving_soon_collection_for_type(
-                self, **kwargs: Any
-            ) -> None:
-                await PlexService._sync_leaving_soon_collection_for_type(
-                    self,  # type: ignore[arg-type]
-                    **kwargs,
-                )
+            async def _make_request(
+                self, endpoint: str, params: dict[str, Any] | None = None, **kwargs: Any
+            ) -> Any:
+                if endpoint == "identity":
+                    return {"MediaContainer": {"machineIdentifier": "machine-1"}}, 200
+                assert params is not None
+                collection_id = endpoint.split("/")[2]
+                members = self.session.collections[collection_id]
+                start = params["X-Plex-Container-Start"]
+                limit = params["X-Plex-Container-Size"]
+                page = members[start : start + limit]
+                self.session.events.append(("read", collection_id))
+                return {
+                    "MediaContainer": {
+                        "size": len(page),
+                        "totalSize": len(members),
+                        "Metadata": [{"ratingKey": item_id} for item_id in page],
+                    }
+                }, 200
 
             async def _get_section_ids_by_type(self, section_type: str) -> list[str]:
                 return ["1"] if section_type == "movie" else []
 
             async def _find_collection_ids_by_title(self, **kwargs: Any) -> list[str]:
-                return []
+                return list(self.session.collections)
 
             async def _resolve_item_section_ids(
                 self, item_ids: set[str]
             ) -> dict[str, str]:
                 return {item_id: "1" for item_id in item_ids}
-
-            async def _get_collection_child_ids_ordered(
-                self, collection_id: str
-            ) -> list[str]:
-                return list(self.children)
-
-            @staticmethod
-            def _extract_metadata_items(payload: Any) -> list[dict[str, Any]]:
-                return PlexService._extract_metadata_items(payload)
-
-            async def _build_item_uri(self, item_ids: Any) -> str:
-                return await PlexService._build_item_uri(
-                    self,  # type: ignore[arg-type]
-                    item_ids,
-                )
-
-            async def _create_collection(self, **kwargs: Any) -> str | None:
-                return await PlexService._create_collection(
-                    self,  # type: ignore[arg-type]
-                    **kwargs,
-                )
-
-            async def _apply_collection_sort(self, **kwargs: Any) -> str | None:
-                return await PlexService._apply_collection_sort(
-                    self,  # type: ignore[arg-type]
-                    **kwargs,
-                )
-
-            async def _apply_collection_visibility(self, **kwargs: Any) -> None:
-                await PlexService._apply_collection_visibility(
-                    self,  # type: ignore[arg-type]
-                    **kwargs,
-                )
-
-            async def _resolve_collection_id(self, **kwargs: Any) -> str | None:
-                return await PlexService._resolve_collection_id(
-                    self,  # type: ignore[arg-type]
-                    **kwargs,
-                )
-
-            async def _apply_collection_poster(self, **kwargs: Any) -> str | None:
-                return await PlexService._apply_collection_poster(
-                    self,  # type: ignore[arg-type]
-                    **kwargs,
-                )
-
-            async def _upload_collection_poster(self, **kwargs: Any) -> None:
-                await PlexService._upload_collection_poster(
-                    self,  # type: ignore[arg-type]
-                    **kwargs,
-                )
-
-            async def _reorder_collection_items(self, **kwargs: Any) -> None:
-                await PlexService._reorder_collection_items(
-                    self,  # type: ignore[arg-type]
-                    **kwargs,
-                )
 
         return FakePlex()
 
@@ -898,6 +880,74 @@ class LeavingSoonPlexCollectionSortTests(unittest.IsolatedAsyncioTestCase):
 
         # the collection itself still exists; only the ordering was skipped
         self.assertEqual(len(fake.session.posts), 1)
+
+    async def test_large_replacement_is_batched_and_verified_before_deleting_old(
+        self,
+    ) -> None:
+        item_ids = [str(item_id) for item_id in range(100_000, 104_208)]
+        fake = self._fake_plex(existing=["10", "20"])
+        fake.session.return_created_id = False
+
+        await fake.sync_leaving_soon_collections(
+            movie_title="Leaving Soon " + "é" * 1300,
+            series_title=None,
+            movie_item_ids=set(item_ids),
+            series_item_ids=set(),
+        )
+
+        create = fake.session.posts[0]
+        membership_requests = [(create["url"], create["params"]), *fake.session.puts]
+        self.assertGreater(len(membership_requests), 1)
+        self.assertLess(len(create["params"]["uri"].rsplit("/", 1)[-1].split(",")), 100)
+        for url, params in membership_requests:
+            prepared = niquests.Request(url=url, params=params).prepare()
+            self.assertLessEqual(len(prepared.url), 8192)
+            self.assertLessEqual(len(params["uri"].rsplit("/", 1)[-1].split(",")), 100)
+        self.assertEqual(fake.session.collections, {"col-new": item_ids})
+        self.assertEqual(fake.session.events.count(("read", "col-new")), 43)
+        self.assertEqual(fake.session.events[-1], ("delete", "col-old"))
+
+    async def test_failed_add_and_incomplete_membership_keep_the_old_collection(
+        self,
+    ) -> None:
+        item_ids = {str(item_id) for item_id in range(500)}
+        for put_error, drop_items, message in (
+            (HTTPError("add failed"), False, "add failed"),
+            (None, True, "membership did not match"),
+        ):
+            with self.subTest(message=message):
+                fake = self._fake_plex(existing=["old"])
+                fake.session.put_error = put_error
+                fake.session.drop_last_item = drop_items
+
+                with self.assertRaisesRegex((HTTPError, ValueError), message):
+                    await fake.sync_leaving_soon_collections(
+                        movie_title="Leaving Soon [Movies]",
+                        series_title=None,
+                        movie_item_ids=item_ids,
+                        series_item_ids=set(),
+                    )
+
+                self.assertEqual(fake.session.collections, {"col-old": ["old"]})
+                self.assertEqual(fake.session.events[-1], ("delete", "col-new"))
+
+    async def test_large_prune_keeps_survivor_order_across_membership_batches(
+        self,
+    ) -> None:
+        survivors = [str(item_id) for item_id in range(325, 0, -1)]
+        fake = self._fake_plex(existing=[*survivors[:200], "remove", *survivors[200:]])
+
+        await fake.prune_leaving_soon_items(
+            movie_title="Leaving Soon [Movies]",
+            series_title="Leaving Soon [Series]",
+            movie_item_ids={"remove"},
+            series_item_ids=set(),
+        )
+
+        self.assertEqual(len(fake.session.puts), 3)
+        self.assertEqual(fake.session.collections, {"col-new": survivors})
+        self.assertEqual(fake.session.events.count(("read", "col-old")), 4)
+        self.assertEqual(fake.session.events[-1], ("delete", "col-old"))
 
 
 class LeavingSoonPlexCollectionVisibilityTests(unittest.IsolatedAsyncioTestCase):

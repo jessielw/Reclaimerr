@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import PurePosixPath
 from typing import Any, TypeAlias
+from urllib.parse import quote_plus
 from xml.etree import ElementTree as ET
 
 import niquests
@@ -67,6 +68,9 @@ PLEX_OWNER_ACCOUNT_ID = "1"
 _METADATA_BATCH_SIZE = 50
 _EPISODE_METADATA_BATCH_SIZE = 100
 _SECTION_METADATA_PAGE_SIZE = 1000
+_COLLECTION_PAGE_SIZE = 100
+_COLLECTION_BATCH_SIZE = 100
+_COLLECTION_URL_BUDGET = 8_192
 # Plex's collection order advanced setting; DEFAULT is absent on purpose so
 # it never touches whatever the user already picked for the collection.
 _PLEX_COLLECTION_SORT_PREFS = {
@@ -482,9 +486,9 @@ class PlexService:
                 section_id=section_id,
                 collection_title=collection_title,
             )
-            for collection_id in collection_ids:
+            for collection_id in tuple(collection_ids):
                 current_item_ids = await self._get_collection_child_ids_ordered(
-                    collection_id
+                    collection_id, require_complete=True
                 )
                 if not set(current_item_ids).intersection(normalized_item_ids):
                     continue
@@ -496,36 +500,19 @@ class PlexService:
                     for item_id in current_item_ids
                     if item_id not in normalized_item_ids
                 ]
-                await self._delete_collection(
+                new_collection_id = await self._replace_collection(
                     section_id=section_id,
-                    collection_id=collection_id,
+                    section_type=section_type,
+                    collection_title=collection_title,
+                    existing_collection_ids=tuple(collection_ids),
+                    replaced_collection_ids=[collection_id],
+                    ordered_item_ids=remaining_item_ids,
+                    collection_sort=collection_sort,
+                    poster=poster,
+                    visibility=visibility,
                 )
-                if remaining_item_ids:
-                    new_collection_id = await self._create_collection(
-                        section_id=section_id,
-                        section_type=section_type,
-                        collection_title=collection_title,
-                        item_ids=remaining_item_ids,
-                    )
-                    new_collection_id = await self._apply_collection_poster(
-                        collection_id=new_collection_id,
-                        section_id=section_id,
-                        collection_title=collection_title,
-                        poster=poster,
-                    )
-                    new_collection_id = await self._apply_collection_sort(
-                        collection_id=new_collection_id,
-                        section_id=section_id,
-                        collection_title=collection_title,
-                        collection_sort=collection_sort,
-                        ordered_item_ids=remaining_item_ids,
-                    )
-                    await self._apply_collection_visibility(
-                        collection_id=new_collection_id,
-                        section_id=section_id,
-                        collection_title=collection_title,
-                        visibility=visibility,
-                    )
+                if new_collection_id is not None:
+                    collection_ids.append(new_collection_id)
 
     async def _sync_leaving_soon_collection_for_type(
         self,
@@ -562,32 +549,52 @@ class PlexService:
                 section_id=section_id,
                 collection_title=collection_title,
             )
-            for collection_id in existing_collection_ids:
-                await self._delete_collection(
-                    section_id=section_id, collection_id=collection_id
-                )
-
-            if not section_expected_ids:
-                continue
-
             ordered_item_ids = order_leaving_soon_item_ids(
                 section_expected_ids,
                 collection_sort=collection_sort,
                 item_deadlines=item_deadlines,
             )
+            await self._replace_collection(
+                section_id=section_id,
+                section_type=section_type,
+                collection_title=collection_title,
+                existing_collection_ids=existing_collection_ids,
+                replaced_collection_ids=existing_collection_ids,
+                ordered_item_ids=ordered_item_ids,
+                collection_sort=collection_sort,
+                poster=poster,
+                visibility=visibility,
+            )
+
+    async def _replace_collection(
+        self,
+        *,
+        section_id: str,
+        section_type: str,
+        collection_title: str,
+        existing_collection_ids: Sequence[str],
+        replaced_collection_ids: Sequence[str],
+        ordered_item_ids: Sequence[str],
+        collection_sort: LeavingSoonCollectionSort,
+        poster: bytes | None,
+        visibility: LeavingSoonVisibility,
+    ) -> str | None:
+        new_collection_id = None
+        if ordered_item_ids:
             new_collection_id = await self._create_collection(
                 section_id=section_id,
                 section_type=section_type,
                 collection_title=collection_title,
+                existing_collection_ids=existing_collection_ids,
                 item_ids=ordered_item_ids,
             )
-            new_collection_id = await self._apply_collection_poster(
+            await self._apply_collection_poster(
                 collection_id=new_collection_id,
                 section_id=section_id,
                 collection_title=collection_title,
                 poster=poster,
             )
-            new_collection_id = await self._apply_collection_sort(
+            await self._apply_collection_sort(
                 collection_id=new_collection_id,
                 section_id=section_id,
                 collection_title=collection_title,
@@ -600,6 +607,12 @@ class PlexService:
                 collection_title=collection_title,
                 visibility=visibility,
             )
+
+        for collection_id in replaced_collection_ids:
+            await self._delete_collection(
+                section_id=section_id, collection_id=collection_id
+            )
+        return new_collection_id
 
     async def _get_section_ids_by_type(self, section_type: str) -> list[str]:
         sections = await self.get_library_sections()
@@ -619,6 +632,7 @@ class PlexService:
             section_id=section_id,
             params={"type": 18},
             timeout=60,
+            require_complete=True,
         )
         normalized_title = collection_title.strip().lower()
         collection_ids: list[str] = []
@@ -630,28 +644,72 @@ class PlexService:
                 collection_ids.append(collection_id)
         return collection_ids
 
-    async def _get_collection_child_ids_ordered(self, collection_id: str) -> list[str]:
+    async def _get_collection_child_ids_ordered(
+        self, collection_id: str, *, require_complete: bool = False
+    ) -> list[str]:
         """Return a collection's rating keys in the order Plex serves them."""
         # the collections endpoint evaluates smart collection filters; the
         # metadata endpoint returns nothing for smart collections
-        try:
-            data, _ = await self._make_request(
-                f"library/collections/{collection_id}/children",
-                timeout=120,
-            )
-        except Exception:
-            LOG.debug(f"Failed to fetch Plex collection children for {collection_id}")
-            return []
-        if not isinstance(data, dict):
-            return []
         item_ids: list[str] = []
         seen: set[str] = set()
-        for item in self._extract_metadata_items(data):
-            item_id = str(item.get("ratingKey", "")).strip()
-            if item_id and item_id not in seen:
-                seen.add(item_id)
-                item_ids.append(item_id)
-        return item_ids
+        start = 0
+        total: int | None = None
+        try:
+            while True:
+                data, _ = await self._make_request(
+                    f"library/collections/{collection_id}/children",
+                    params={
+                        "X-Plex-Container-Start": start,
+                        "X-Plex-Container-Size": _COLLECTION_PAGE_SIZE,
+                    },
+                    timeout=120,
+                )
+                container = (
+                    data.get("MediaContainer") if isinstance(data, dict) else None
+                )
+                if not isinstance(container, dict):
+                    raise ValueError("Plex returned an invalid collection page")
+                page = self._extract_metadata_items(data)
+                reported_total = as_int(container.get("totalSize"))
+                if reported_total is not None:
+                    if (
+                        require_complete
+                        and total is not None
+                        and total != reported_total
+                    ):
+                        raise ValueError(
+                            "Plex collection size changed during pagination"
+                        )
+                    total = reported_total
+                reported_size = as_int(container.get("size"))
+                if reported_size is not None and reported_size != len(page):
+                    raise ValueError("Plex returned an incomplete collection page")
+                previous_count = len(item_ids)
+                for item in page:
+                    item_id = str(item.get("ratingKey") or "").strip()
+                    if item_id and item_id not in seen:
+                        seen.add(item_id)
+                        item_ids.append(item_id)
+                    elif require_complete:
+                        raise ValueError(
+                            "Plex returned an invalid or repeated collection member"
+                        )
+                start += len(page)
+                if total is not None and start >= total:
+                    if require_complete and start != total:
+                        raise ValueError(
+                            "Plex returned more collection members than expected"
+                        )
+                    return item_ids
+                if total is None and len(page) < _COLLECTION_PAGE_SIZE:
+                    return item_ids
+                if len(item_ids) == previous_count:
+                    raise ValueError("Plex collection pagination did not advance")
+        except Exception:
+            if require_complete:
+                raise
+            LOG.debug(f"Failed to fetch Plex collection children for {collection_id}")
+            return []
 
     async def _get_collection_child_ids(self, collection_id: str) -> set[str]:
         return set(await self._get_collection_child_ids_ordered(collection_id))
@@ -685,39 +743,120 @@ class PlexService:
         section_id: str,
         section_type: str,
         collection_title: str,
+        existing_collection_ids: Sequence[str],
         item_ids: Sequence[str],
-    ) -> str | None:
-        """Create a collection from an ordered list of rating keys.
-
-        Returns the new collection's rating key so the caller can apply a sort
-        preference to it, or None when Plex answered without usable metadata.
-        """
-        if not item_ids:
-            return None
-        uri = await self._build_item_uri(item_ids)
-        collection_type = 1 if section_type == "movie" else 2
+    ) -> str:
+        """Build and verify a new collection before the caller removes any old one."""
+        ordered_item_ids = list(dict.fromkeys(item_ids))
+        uri_prefix = await self._get_collection_item_uri_prefix()
+        create_url = f"{self.plex_url}/library/collections"
+        create_params = {
+            "type": "1" if section_type == "movie" else "2",
+            "title": collection_title,
+            "smart": "0",
+            "sectionId": section_id,
+        }
+        first_batch = next(
+            self._collection_item_batches(
+                create_url, create_params, uri_prefix, ordered_item_ids
+            )
+        )
         response = await self.session.post(
-            f"{self.plex_url}/library/collections",
-            params={
-                "type": str(collection_type),
-                "title": collection_title,
-                "smart": "0",
-                "sectionId": section_id,
-                "uri": uri,
-            },
+            create_url,
+            params={**create_params, "uri": uri_prefix + ",".join(first_batch)},
             timeout=60,
         )
         response.raise_for_status()
+        collection_id = None
         try:
             for item in self._extract_metadata_items(response.json()):
-                if rating_key := str(item.get("ratingKey", "")).strip():
-                    return rating_key
-        except Exception:
+                if rating_key := str(item.get("ratingKey") or "").strip():
+                    collection_id = rating_key
+                    break
+        except ValueError:
             LOG.debug(
                 f"Plex returned no usable metadata for new collection "
                 f"{collection_title!r}"
             )
-        return None
+
+        if collection_id is None:
+            matching_ids = await self._find_collection_ids_by_title(
+                section_id=section_id, collection_title=collection_title
+            )
+            new_ids = set(matching_ids).difference(existing_collection_ids)
+            if len(new_ids) == 1:
+                collection_id = new_ids.pop()
+        if collection_id is None or collection_id in existing_collection_ids:
+            raise ValueError(
+                f"Could not identify the new Plex collection {collection_title!r}"
+            )
+
+        try:
+            add_url = f"{create_url}/{collection_id}/items"
+            for batch in self._collection_item_batches(
+                add_url, {}, uri_prefix, ordered_item_ids[len(first_batch) :]
+            ):
+                response = await self.session.put(
+                    add_url,
+                    params={"uri": uri_prefix + ",".join(batch)},
+                    timeout=60,
+                )
+                response.raise_for_status()
+            actual_ids = set(
+                await self._get_collection_child_ids_ordered(
+                    collection_id, require_complete=True
+                )
+            )
+            expected_ids = set(ordered_item_ids)
+            if actual_ids != expected_ids:
+                raise ValueError(
+                    f"Plex collection {collection_id} membership did not match "
+                    f"({len(expected_ids - actual_ids)} missing, "
+                    f"{len(actual_ids - expected_ids)} unexpected)"
+                )
+        except Exception:
+            try:
+                await self._delete_collection(
+                    section_id=section_id, collection_id=collection_id
+                )
+            except Exception as e:
+                LOG.warning(
+                    f"Failed to clean up incomplete Plex collection {collection_id}: {e}"
+                )
+            raise
+        return collection_id
+
+    @staticmethod
+    def _collection_item_batches(
+        url: str, params: dict[str, str], uri_prefix: str, item_ids: Sequence[str]
+    ) -> Iterator[list[str]]:
+        if not item_ids:
+            return
+        # Measure the encoded URL, including the path, title and fixed query
+        # parameters. Each comma separating rating keys encodes as %2C.
+        base_url = (
+            niquests.Request(url=url, params={**params, "uri": uri_prefix})
+            .prepare()
+            .url
+        )
+        if base_url is None:
+            raise ValueError("Could not prepare the Plex collection URL")
+        available = _COLLECTION_URL_BUDGET - len(base_url)
+        batch: list[str] = []
+        size = 0
+        for item_id in item_ids:
+            item_size = len(quote_plus(item_id))
+            if item_size > available:
+                raise ValueError("Plex collection item exceeds the encoded URL budget")
+            if batch and (
+                len(batch) == _COLLECTION_BATCH_SIZE or size + 3 + item_size > available
+            ):
+                yield batch
+                batch = []
+                size = 0
+            size += item_size + (3 if batch else 0)
+            batch.append(item_id)
+        yield batch
 
     async def _resolve_collection_id(
         self, *, collection_id: str | None, section_id: str, collection_title: str
@@ -994,7 +1133,7 @@ class PlexService:
                 )
             ) from e
 
-    async def _build_item_uri(self, item_ids: Sequence[str]) -> str:
+    async def _get_collection_item_uri_prefix(self) -> str:
         identity, _ = await self._make_request("identity")
         media_container = (
             identity.get("MediaContainer", {}) if isinstance(identity, dict) else {}
@@ -1002,17 +1141,7 @@ class PlexService:
         machine_id = str(media_container.get("machineIdentifier", "")).strip()
         if not machine_id:
             raise ValueError("Missing Plex machine identifier")
-        # dedupe without reordering: the caller decides the order, and Plex
-        # seeds a new collection's custom order from the order given here
-        ordered_item_ids = list(
-            dict.fromkeys(
-                stripped for item_id in item_ids if (stripped := str(item_id).strip())
-            )
-        )
-        return (
-            f"server://{machine_id}/com.plexapp.plugins.library/library/metadata/"
-            + ",".join(ordered_item_ids)
-        )
+        return f"server://{machine_id}/com.plexapp.plugins.library/library/metadata/"
 
     async def _resolve_item_section_ids(self, item_ids: set[str]) -> dict[str, str]:
         item_section_ids: dict[str, str] = {}
