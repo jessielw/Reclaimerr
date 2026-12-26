@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **Collection Membership** in **Settings → General → Leaving Soon Collections** now offers **Scheduled deletions only**. This mode follows the dashboard and includes manual schedules, approved requests with a deletion date, and eligible automatic deletions. **All cleanup candidates** remains the default. (#608)
+- Support for Silo media server - see [docs](https://jessielw.github.io/Reclaimerr/usage/silo/).
 
 ### Changed
 
