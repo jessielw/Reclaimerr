@@ -21,6 +21,7 @@
   "devDependencies": {
     "@internationalized/date": "^3.12.4",
     "@lucide/svelte": "^1.96.0",
+    "@sveltejs/ts-content-mapper": "^0.2.2",
     "@sveltejs/vite-plugin-svelte": "^7.4.0",
     "@tailwindcss/vite": "^4.3.5",
     "@tsconfig/svelte": "^5.0.9",
@@ -42,7 +43,7 @@
     "tailwindcss": "^4.1.18",
     "tslib": "^2.9.1",
     "tw-animate-css": "^1.5.0",
-    "typescript": "^6.0.3",
+    "typescript": "^7.1.2",
     "vite": "^8.4.5"
   },
   "dependencies": {

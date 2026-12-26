@@ -358,7 +358,8 @@ export interface GeneralSettings {
 
 // Plex only - Emby and Jellyfin expose no server-side collection ordering.
 // Keep in sync with backend/enums/media.py.
-export type LeavingSoonCollectionMembership = "all_candidates" | "scheduled_only";
+export type LeavingSoonCollectionMembership =
+  "all_candidates" | "scheduled_only";
 export type LeavingSoonCollectionSort = "default" | "alpha" | "leaving_soonest";
 
 export type ApiTokenScope =

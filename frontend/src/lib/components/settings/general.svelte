@@ -148,7 +148,14 @@
   >("unmonitor");
   let pathSuggestions = $state<string[]>([]);
   let pathMappingScopes = $state<PathMappingScope[]>([]);
-  const serviceTypeOptions = ["plex", "jellyfin", "emby", "silo", "radarr", "sonarr"];
+  const serviceTypeOptions = [
+    "plex",
+    "jellyfin",
+    "emby",
+    "silo",
+    "radarr",
+    "sonarr",
+  ];
 
   // number inputs bind as number|null once edited, so don't assume a string
   const parseOptionalSeconds = (
@@ -913,8 +920,8 @@
             </Select.Content>
           </Select.Root>
           <p class="text-xs text-muted-foreground mt-2">
-            Scheduled deletions include manual schedules, approved requests
-            with a deletion date, and automatic deletions.
+            Scheduled deletions include manual schedules, approved requests with
+            a deletion date, and automatic deletions.
           </p>
         </div>
         <div class="mt-4 max-w-md">

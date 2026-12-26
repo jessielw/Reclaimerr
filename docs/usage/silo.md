@@ -26,16 +26,9 @@
 
 ## Verification
 
-The disposable WSL test ran Radarr 7.1.2 and Silo build
-[`fe7fb0e`](https://github.com/Silo-Server/silo-server/commit/fe7fb0e2a0cb6422f9e541c858598d67742c7107).
-Reclaimerr’s Radarr client deleted a generated movie file by its exact file ID.
-The file disappeared from disk, and Reclaimerr’s Silo client rescanned its
-folder. Silo dropped that file from its catalog and kept the control file.
+The disposable WSL test ran Radarr 7.1.2 and Silo build [`fe7fb0e`](https://github.com/Silo-Server/silo-server/commit/fe7fb0e2a0cb6422f9e541c858598d67742c7107). Reclaimerr’s Radarr client deleted a generated movie file by its exact file ID. The file disappeared from disk, and Reclaimerr’s Silo client rescanned its folder. Silo dropped that file from its catalog and kept the control file.
 
-Regression tests cover the local duplicate fallback, including rejection when
-the catalog changed, no distinct local copy can be kept, or a file spans several
-episodes. The live Radarr test exercised the clients directly. The queued
-Reclaimerr job and a live Sonarr deletion were outside that test.
+Regression tests cover the local duplicate fallback, including rejection when the catalog changed, no distinct local copy can be kept, or a file spans several episodes. The live Radarr test exercised the clients directly. The queued Reclaimerr job and a live Sonarr deletion were outside that test.
 
 ## What can improve next
 
