@@ -9,6 +9,7 @@ from pydantic_core import PydanticCustomError
 
 from backend.database.models import User
 from backend.enums import (
+    LeavingSoonCollectionMembership,
     LeavingSoonCollectionSort,
     MediaType,
     NotificationChannel,
@@ -91,7 +92,7 @@ class ServiceConfigUpdate(BaseModel):
     api_key: str | None = None  # None = keep existing key (used if frontend changes it)
     enabled: bool
     extra_settings: dict[str, Any] | None = None
-    # only plex/jellyfin/emby are eligible; at most one server may have this True
+    # Only media servers are eligible; at most one server may have this True.
     is_main: bool = False
     libraries: list[dict[str, Any]] | None = None
 
@@ -119,6 +120,8 @@ class ServiceConfigUpdate(BaseModel):
                 allowed.add("tautulli")
             elif self.service_type in {Service.JELLYFIN, Service.EMBY}:
                 allowed.add("playback_reporting")
+            elif self.service_type is Service.SILO:
+                allowed = {"automatic", "silo"}
             if (
                 self.service_type not in MEDIA_SERVERS
                 or not isinstance(settings["playback_history_provider"], str)
@@ -461,6 +464,9 @@ class GeneralSettingsResponse(BaseModel):
     leaving_soon_series_collection_title: str = Field(
         default=DEFAULT_LEAVING_SOON_SERIES_TITLE,
         max_length=MAX_LEAVING_SOON_TITLE_LENGTH,
+    )
+    leaving_soon_collection_membership: LeavingSoonCollectionMembership = (
+        LeavingSoonCollectionMembership.ALL_CANDIDATES
     )
     leaving_soon_collection_sort: LeavingSoonCollectionSort = (
         LeavingSoonCollectionSort.DEFAULT

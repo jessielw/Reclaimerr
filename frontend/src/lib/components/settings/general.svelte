@@ -18,6 +18,7 @@
   import {
     PageAccess,
     type GeneralSettings,
+    type LeavingSoonCollectionMembership,
     type LeavingSoonCollectionSort,
     type PathMapping,
     type RequesterWatchUserMapping,
@@ -35,6 +36,13 @@
   // sync with backend/utils/helpers.py.
   const DEFAULT_LEAVING_SOON_MOVIE_TITLE = "Leaving Soon [Movies]";
   const DEFAULT_LEAVING_SOON_SERIES_TITLE = "Leaving Soon [Series]";
+  const LEAVING_SOON_MEMBERSHIP_LABELS: Record<
+    LeavingSoonCollectionMembership,
+    string
+  > = {
+    all_candidates: "All cleanup candidates",
+    scheduled_only: "Scheduled deletions only",
+  };
   const LEAVING_SOON_SORT_LABELS: Record<LeavingSoonCollectionSort, string> = {
     default: "Server default (don't change it)",
     alpha: "Alphabetical",
@@ -95,6 +103,8 @@
   let leavingSoonSeriesCollectionTitle = $state(
     DEFAULT_LEAVING_SOON_SERIES_TITLE,
   );
+  let leavingSoonCollectionMembership =
+    $state<LeavingSoonCollectionMembership>("all_candidates");
   let leavingSoonCollectionSort = $state<LeavingSoonCollectionSort>("default");
   let leavingSoonVisibleOnRecommended = $state(false);
   let leavingSoonVisibleOnHome = $state(false);
@@ -138,7 +148,14 @@
   >("unmonitor");
   let pathSuggestions = $state<string[]>([]);
   let pathMappingScopes = $state<PathMappingScope[]>([]);
-  const serviceTypeOptions = ["plex", "jellyfin", "emby", "radarr", "sonarr"];
+  const serviceTypeOptions = [
+    "plex",
+    "jellyfin",
+    "emby",
+    "silo",
+    "radarr",
+    "sonarr",
+  ];
 
   // number inputs bind as number|null once edited, so don't assume a string
   const parseOptionalSeconds = (
@@ -271,6 +288,7 @@
         leaving_soon_enabled: leavingSoonEnabled,
         leaving_soon_movie_collection_title: leavingSoonMovieTitle,
         leaving_soon_series_collection_title: leavingSoonSeriesTitle,
+        leaving_soon_collection_membership: leavingSoonCollectionMembership,
         leaving_soon_collection_sort: leavingSoonCollectionSort,
         leaving_soon_visible_on_recommended: leavingSoonVisibleOnRecommended,
         leaving_soon_visible_on_home: leavingSoonVisibleOnHome,
@@ -526,6 +544,8 @@
         leavingSoonSeriesCollectionTitle =
           settings.leaving_soon_series_collection_title ??
           DEFAULT_LEAVING_SOON_SERIES_TITLE;
+        leavingSoonCollectionMembership =
+          settings.leaving_soon_collection_membership ?? "all_candidates";
         leavingSoonCollectionSort =
           settings.leaving_soon_collection_sort ?? "default";
         leavingSoonVisibleOnRecommended =
@@ -875,6 +895,35 @@
             The movie and series collections must have different names.
           </p>
         {/if}
+        <div class="mt-4 max-w-md">
+          <Label for="leavingSoonCollectionMembership" class="mb-2">
+            <span class="text-sm text-foreground">Collection Membership</span>
+          </Label>
+          <Select.Root
+            type="single"
+            bind:value={leavingSoonCollectionMembership}
+            name="leavingSoonCollectionMembership"
+          >
+            <Select.Trigger
+              id="leavingSoonCollectionMembership"
+              class="w-full text-foreground"
+            >
+              {LEAVING_SOON_MEMBERSHIP_LABELS[leavingSoonCollectionMembership]}
+            </Select.Trigger>
+            <Select.Content>
+              <Select.Item value="all_candidates">
+                {LEAVING_SOON_MEMBERSHIP_LABELS.all_candidates}
+              </Select.Item>
+              <Select.Item value="scheduled_only">
+                {LEAVING_SOON_MEMBERSHIP_LABELS.scheduled_only}
+              </Select.Item>
+            </Select.Content>
+          </Select.Root>
+          <p class="text-xs text-muted-foreground mt-2">
+            Scheduled deletions include manual schedules, approved requests with
+            a deletion date, and automatic deletions.
+          </p>
+        </div>
         <div class="mt-4 max-w-md">
           <Label for="leavingSoonCollectionSort" class="mb-2">
             <span class="text-sm text-foreground">Collection Sort (Plex)</span>

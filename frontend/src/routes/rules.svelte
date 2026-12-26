@@ -165,6 +165,7 @@
         ["jellyfin", SettingsTab.Jellyfin],
         ["plex", SettingsTab.Plex],
         ["emby", SettingsTab.Emby],
+        ["silo", SettingsTab.Silo],
       ];
 
       for (const [serviceId, serviceType] of sources) {

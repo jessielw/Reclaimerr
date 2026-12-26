@@ -69,6 +69,7 @@ nav:
       - How It Works: usage/how-it-works.md
       - Deletion Flow: usage/deletion-flow.md
       - Duplicates: usage/duplicates.md
+      - Silo: usage/silo.md
       - Rules: usage/rules.md
       - Community Rules: community-rules/index.md
       - Scripting Arr Changes: usage/scripting-arr-changes.md

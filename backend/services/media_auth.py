@@ -487,6 +487,76 @@ async def authenticate_emby_family_credentials(
         )
 
 
+async def authenticate_silo_credentials(
+    *, provider: MediaAuthProvider, username: str, password: str
+) -> DiscoveredMediaUser:
+    base_url = f"{provider.base_url.rstrip('/')}/api/v2"
+    async with service_session() as session:
+        try:
+            response = await session.post(
+                f"{base_url}/auth/login",
+                json={"username": username, "password": password},
+                timeout=30,
+                allow_redirects=False,
+            )
+            if response.status_code in {400, 401, 403, 422}:
+                raise MediaAuthCredentialsError("Invalid Silo credentials")
+            if response.status_code != 200:
+                raise MediaAuthProviderError("Silo sign-in is unavailable")
+            data = response.json()
+        except MediaAuthError:
+            raise
+        except (ValueError, niquests.exceptions.RequestException) as exc:
+            raise MediaAuthProviderError("Silo sign-in failed") from exc
+        if not isinstance(data, dict):
+            raise MediaAuthProviderError("Silo returned an invalid login response")
+        access_token = data.get("access_token")
+        try:
+            user = data.get("user")
+            if (
+                not isinstance(user, dict)
+                or not isinstance(access_token, str)
+                or not access_token
+            ):
+                raise MediaAuthProviderError(
+                    "Silo returned an incomplete login response"
+                )
+            if user.get("password_change_required") is True:
+                raise MediaAuthAccessDeniedError(
+                    "Change the account password in Silo before signing in"
+                )
+            account_id, account_name = user.get("id"), user.get("username")
+            if not isinstance(account_id, str) or not isinstance(account_name, str):
+                raise MediaAuthProviderError(
+                    "Silo returned an invalid account identity"
+                )
+            email = user.get("email")
+            return _build_discovered_user(
+                provider=provider,
+                source_user_id=account_id,
+                username=account_name,
+                display_name=account_name,
+                email=email if isinstance(email, str) else None,
+                raw={"provider": Service.SILO.value},
+                local_role=UserRole.ADMIN
+                if user.get("role") == "admin"
+                else UserRole.USER,
+            )
+        finally:
+            if isinstance(access_token, str) and access_token:
+                try:
+                    logout = await session.post(
+                        f"{base_url}/auth/logout",
+                        headers={"Authorization": f"Bearer {access_token}"},
+                        timeout=5,
+                        allow_redirects=False,
+                    )
+                    if logout.status_code != 204:
+                        LOG.warning("Silo did not revoke the temporary sign-in session")
+                except niquests.exceptions.RequestException:
+                    LOG.warning("Could not revoke the temporary Silo sign-in session")
+
+
 async def start_plex_pin_flow(
     *,
     provider: MediaAuthProvider,

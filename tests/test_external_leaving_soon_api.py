@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -9,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.api.routes.dashboard import router as dashboard_router
+from backend.api.routes.settings import general as general_settings
 from backend.api.routes.v1 import router
 from backend.core.api_tokens import generate_api_token
 from backend.core.auth import get_current_user
@@ -21,6 +23,7 @@ from backend.database.models import (
     GeneralSettings,
     Movie,
     MovieVersion,
+    ProtectedMedia,
     ReclaimCandidate,
     ReclaimRule,
     ScheduledDeletion,
@@ -34,13 +37,17 @@ from backend.database.models import (
 from backend.enums import (
     BackgroundJobStatus,
     BackgroundJobType,
+    LeavingSoonCollectionMembership,
     MediaType,
     PageAccess,
     ProtectionRequestStatus,
     Service,
+    UserRole,
 )
+from backend.models.settings import GeneralSettingsResponse
 from backend.models.storage import StoragePressurePolicy, StoragePressureSource
 from backend.services.reclaim_stats import next_auto_delete_at
+from backend.tasks import cleanup
 from backend.tasks.cleanup import _build_leaving_soon_expected_item_ids
 
 pytestmark = pytest.mark.anyio
@@ -230,6 +237,122 @@ async def test_pressure_review_visibility_matches_media_server_collections(clien
     selected.auto_delete_cancelled_at = NOW
     await db.commit()
     await assert_visible({mixed.id}, {"mixed"})
+
+
+async def test_scheduled_collection_sync_uses_active_deletion_intents(
+    client_db, monkeypatch
+):
+    _, db = client_db
+    config = ServiceConfig(
+        service_type=Service.PLEX,
+        name="Plex",
+        base_url="http://plex",
+        api_key="test",
+        enabled=True,
+        is_main=True,
+    )
+    settings = GeneralSettings(leaving_soon_enabled=True)
+    admin = User(username="admin", password_hash="hashed", role=UserRole.ADMIN)
+    disabled_auto_delete = ReclaimRule(
+        name="Review only",
+        media_type=MediaType.MOVIE,
+        action={"auto_delete_enabled": False},
+    )
+    db.add_all([config, settings, admin, disabled_auto_delete])
+
+    async def add_version(movie_id, item_id):
+        version = MovieVersion(
+            movie_id=movie_id,
+            service=Service.PLEX,
+            service_item_id=item_id,
+            service_media_id=item_id,
+            library_id="library",
+            library_name="Movies",
+        )
+        db.add(version)
+        await db.flush()
+        return version
+
+    review_only = await add_candidate(db, rule=disabled_auto_delete)
+    await add_version(review_only.movie_id, "review-only")
+    canceled = await add_candidate(db, auto_delete_cancelled_at=NOW)
+    await add_version(canceled.movie_id, "canceled")
+    postponed_until = NOW + timedelta(days=7)
+    postponed = await add_candidate(db, auto_delete_postponed_until=postponed_until)
+    version = await add_version(postponed.movie_id, "postponed")
+    postponed.movie_version_id = version.id
+    await add_version(postponed.movie_id, "other-version")
+    protected = await add_candidate(db)
+    version = await add_version(protected.movie_id, "protected")
+    protected.movie_version_id = version.id
+    db.add(ProtectedMedia(media_type=MediaType.MOVIE, movie_version_id=version.id))
+
+    for index, name in enumerate(
+        ("manual", "approved", "canceled-schedule", "protected-schedule"), start=500
+    ):
+        movie = Movie(title=name, tmdb_id=index)
+        db.add(movie)
+        await db.flush()
+        await add_version(movie.id, name)
+        request = None
+        if name == "approved":
+            request = DeleteRequest(
+                media_type=MediaType.MOVIE,
+                movie_id=movie.id,
+                requested_by_user_id=admin.id,
+                status=ProtectionRequestStatus.APPROVED,
+            )
+            db.add(request)
+            await db.flush()
+        await add_schedule(
+            db,
+            media_id=movie.id,
+            delete_request_id=request.id if request else None,
+            state="canceled" if name == "canceled-schedule" else "scheduled",
+        )
+        if name == "protected-schedule":
+            db.add(ProtectedMedia(media_type=MediaType.MOVIE, movie_id=movie.id))
+
+    media_server = AsyncMock()
+    monkeypatch.setattr(
+        cleanup.service_manager, "get_media_server", lambda *_: media_server
+    )
+    await db.commit()
+    await cleanup._sync_leaving_soon_collections(db)
+    legacy_sync = media_server.sync_leaving_soon_collections.call_args.kwargs
+    assert legacy_sync["movie_item_ids"] == {
+        "review-only",
+        "canceled",
+        "postponed",
+        "other-version",
+        "protected",
+        "manual",
+        "approved",
+        "protected-schedule",
+    }
+
+    request_sync = Mock()
+    monkeypatch.setattr(general_settings, "request_leaving_soon_sync", request_sync)
+    saved = await general_settings.update_general_settings(
+        GeneralSettingsResponse(
+            leaving_soon_enabled=True,
+            leaving_soon_collection_membership=LeavingSoonCollectionMembership.SCHEDULED_ONLY,
+        ),
+        admin,
+        db,
+    )
+    assert saved.leaving_soon_collection_membership is (
+        LeavingSoonCollectionMembership.SCHEDULED_ONLY
+    )
+    request_sync.assert_called_once_with()
+    await cleanup._sync_leaving_soon_collections(db)
+    scheduled_sync = media_server.sync_leaving_soon_collections.call_args.kwargs
+    assert scheduled_sync["movie_item_ids"] == {"manual", "approved", "postponed"}
+    assert scheduled_sync["item_deadlines"] == {
+        "manual": NOW + timedelta(days=3),
+        "approved": NOW + timedelta(days=3),
+        "postponed": postponed_until,
+    }
 
 
 async def test_combines_sources_and_exposes_only_public_fields(client_db):

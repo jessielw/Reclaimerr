@@ -6,9 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Collection Membership** in **Settings → General → Leaving Soon Collections** now offers **Scheduled deletions only**. This mode follows the dashboard and includes manual schedules, approved requests with a deletion date, and eligible automatic deletions. **All cleanup candidates** remains the default. (#608)
+
 ### Changed
 
 - Auto-created system email destinations no longer enable **New Cleanup Candidates** by default for non-admin users. Admins still receive it by default, and any user can opt in manually.
+
+### Fixed
+
+- Large Plex Leaving Soon collections now sync and prune in batches to avoid request URL limits. Reclaimerr verifies the replacement collection before removing the existing one. (#607)
 
 ## [0.6.31] - 2026-12-19
 

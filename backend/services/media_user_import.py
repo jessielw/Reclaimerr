@@ -50,6 +50,7 @@ from backend.services.media_auth import (
     upsert_media_identity,
 )
 from backend.services.seerr_emails import load_seerr_email_directory
+from backend.services.silo import SiloClient
 from backend.services.smtp import auto_enable_system_email
 
 MAX_IMPORT_USERS = 1000
@@ -92,11 +93,12 @@ def _source(
     *,
     plex: bool = False,
 ) -> ImportSource:
-    source_id = str(payload.get("id" if plex else "Id") or "").strip()
+    silo = provider.service_type is Service.SILO
+    source_id = str(payload.get("id" if plex or silo else "Id") or "").strip()
     username = str(
         (
             (payload.get("username") or payload.get("title"))
-            if plex
+            if plex or silo
             else payload.get("Name") or ""
         )
         or ""
@@ -106,7 +108,7 @@ def _source(
     # Never synthesize email addresses from usernames. Invalid optional email is absent.
     email = (
         _emby_family_email({"Email": payload.get("email")})
-        if plex
+        if plex or silo
         else _emby_family_email(payload)
     )
     if email and len(email) > 120:
@@ -117,6 +119,8 @@ def _source(
             "Unsupported Plex profile: a sign-in-capable Plex account is required"
         )
     elif not plex and _media_policy_bool(payload.get("Policy"), "IsDisabled"):
+        skip_reason = "Media server user is disabled"
+    elif silo and payload.get("enabled") is not True:
         skip_reason = "Media server user is disabled"
     return ImportSource(
         _build_discovered_user(
@@ -153,6 +157,16 @@ async def _with_seerr_emails(sources: list[ImportSource]) -> list[ImportSource]:
     return filled
 
 
+async def _prepare_import_sources(sources: list[ImportSource]) -> list[ImportSource]:
+    ids = [source.identity.source_user_id for source in sources]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Media server returned duplicate user IDs")
+    if len(ids) > MAX_IMPORT_USERS:
+        raise ValueError("Media server directory exceeds the 1,000-user import limit")
+    sources = await _with_seerr_emails(sources)
+    return sorted(sources, key=lambda source: source.identity.source_user_id)
+
+
 async def discover_import_users(
     provider: MediaAuthProvider,
     api_key: str,
@@ -160,6 +174,14 @@ async def discover_import_users(
     """Strict discovery: transport failures must never look like an empty directory."""
     token = _decrypt_api_key(api_key)
     try:
+        if provider.service_type is Service.SILO:
+            client = SiloClient(token, provider.base_url)
+            try:
+                return await _prepare_import_sources(
+                    [_source(provider, user) for user in await client.get_accounts()]
+                )
+            finally:
+                await client.close()
         # media server calls follow SERVICE_TLS_VERIFY; plex.tv stays verified
         async with niquests.AsyncSession() as http, service_session() as server_http:
             if provider.service_type is not Service.PLEX:
@@ -230,15 +252,7 @@ async def discover_import_users(
                         and str(user.get("id")) != sources[0].identity.source_user_id
                     ):
                         sources.append(_source(provider, dict(user.attrib), plex=True))
-        sources = await _with_seerr_emails(sources)
-        ids = [source.identity.source_user_id for source in sources]
-        if len(ids) != len(set(ids)):
-            raise ValueError("Media server returned duplicate user IDs")
-        if len(ids) > MAX_IMPORT_USERS:
-            raise ValueError(
-                "Media server directory exceeds the 1,000-user import limit"
-            )
-        return sorted(sources, key=lambda source: source.identity.source_user_id)
+        return await _prepare_import_sources(sources)
     except Exception as exc:
         # URLs and exceptions from provider clients can contain credentials.
         LOG.warning(

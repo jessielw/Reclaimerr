@@ -55,4 +55,5 @@ export const HISTORY_PROVIDER_LABELS: Record<string, string> = {
   tracearr: "Tracearr",
   tautulli: "Tautulli",
   playback_reporting: "Playback Reporting",
+  silo: "Silo recorded playback",
 };
