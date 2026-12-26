@@ -156,6 +156,7 @@ from backend.database.models import (
     SupplementalMediaMatch,
 )
 from backend.enums import (
+    LeavingSoonCollectionMembership,
     LeavingSoonCollectionSort,
     MediaType,
     NotificationType,
@@ -193,12 +194,14 @@ from backend.services.candidate_blockers import (
 )
 from backend.services.candidate_lifecycle import reconcile_candidate_schedule_events
 from backend.services.episode_ordering import EpisodeOrderingSnapshot
+from backend.services.leaving_soon import load_scheduled_leaving_soon
 from backend.services.lifecycle_webhooks import (
     dispatch_candidate_file_event,
     enqueue_event_deliveries,
 )
 from backend.services.media_favorites_cache import media_favorites_snapshot_cache
 from backend.services.media_identity import load_media_identity_ownership
+from backend.services.media_server_items import MediaItemTarget, load_media_server_items
 from backend.services.media_watch_snapshot_cache import media_watch_snapshot_cache
 from backend.services.notifications import (
     batch_cleanup_removal_notifications,
@@ -5328,6 +5331,7 @@ LEAVING_SOON_MEDIA_SERVICES = {
     Service.PLEX,
     Service.JELLYFIN,
     Service.EMBY,
+    Service.SILO,
 }
 
 
@@ -5569,9 +5573,51 @@ def _record_item_deadline(
         config_deadlines[normalized_item_id] = deadline
 
 
+async def _build_scheduled_leaving_soon_item_ids(
+    db: AsyncSession,
+    configs: list[ServiceConfig],
+) -> tuple[dict[int, set[str]], dict[int, set[str]], dict[int, dict[str, datetime]]]:
+    movies: dict[int, set[str]] = {}
+    series: dict[int, set[str]] = {}
+    deadlines: dict[int, dict[str, datetime]] = {}
+    if not configs:
+        return movies, series, deadlines
+
+    config_ids = {config.id for config in configs}
+    target_deadlines: dict[MediaItemTarget, datetime] = {}
+    for item in await load_scheduled_leaving_soon(db):
+        # Series collections contain shows, even for season or episode schedules.
+        target = MediaItemTarget(
+            item.media_type,
+            item.media_id,
+            "series" if item.media_type is MediaType.SERIES else item.scope,
+            movie_version_id=item.movie_version_id,
+        )
+        target_deadlines.setdefault(target, item.delete_at)
+
+    for target, items in (await load_media_server_items(db, target_deadlines)).items():
+        expected = movies if target.media_type is MediaType.MOVIE else series
+        for item in items:
+            config_id = item.source_service_config_id
+            if config_id not in config_ids:
+                continue
+            _append_config_item_id(
+                expected, config_id=config_id, item_id=item.source_item_id
+            )
+            _record_item_deadline(
+                deadlines,
+                config_id=config_id,
+                item_id=item.source_item_id,
+                deadline=target_deadlines[target],
+            )
+    return movies, series, deadlines
+
+
 async def _build_leaving_soon_expected_item_ids(
     db: AsyncSession,
     configs: list[ServiceConfig],
+    *,
+    membership: str = LeavingSoonCollectionMembership.ALL_CANDIDATES.value,
 ) -> tuple[dict[int, set[str]], dict[int, set[str]], dict[int, dict[str, datetime]]]:
     """Resolve expected Leaving Soon item IDs, keyed by service_config_id.
 
@@ -5585,6 +5631,9 @@ async def _build_leaving_soon_expected_item_ids(
     unconditionally - it costs one extra rule query and no per-candidate work -
     so callers that don't sort simply ignore it.
     """
+    if membership == LeavingSoonCollectionMembership.SCHEDULED_ONLY:
+        return await _build_scheduled_leaving_soon_item_ids(db, configs)
+
     resolve_config_id = _leaving_soon_config_id_resolver(configs)
     movie_expected_by_config: dict[int, set[str]] = {}
     series_expected_by_config: dict[int, set[str]] = {}
@@ -5927,7 +5976,7 @@ async def _sync_leaving_soon_collections(db: AsyncSession) -> None:
         collection_thumbs,
         collection_visibility,
     ) = await _load_leaving_soon_collection_settings(db)
-    if not enabled:
+    if not enabled or settings_row is None:
         await _cleanup_disabled_leaving_soon_collections(
             db,
             settings_row=settings_row,
@@ -5940,7 +5989,9 @@ async def _sync_leaving_soon_collections(db: AsyncSession) -> None:
         movie_expected_by_config,
         series_expected_by_config,
         deadlines_by_config,
-    ) = await _build_leaving_soon_expected_item_ids(db, configs)
+    ) = await _build_leaving_soon_expected_item_ids(
+        db, configs, membership=settings_row.leaving_soon_collection_membership
+    )
     updated_last_success_titles = dict(last_success_titles_by_config)
     last_success_changed = False
 
@@ -6034,8 +6085,6 @@ async def _sync_leaving_soon_collections(db: AsyncSession) -> None:
         last_success_changed = True
 
     if not last_success_changed:
-        return
-    if settings_row is None:
         return
 
     settings_row.leaving_soon_last_success_titles = (
@@ -9596,6 +9645,29 @@ async def _delete_cleanup_candidates_unlocked() -> dict[str, int]:
     LOG.info("Starting automatic cleanup candidate deletion")
 
     async with track_task_execution(Task.DELETE_CLEANUP_CANDIDATES):
+        async with async_db() as session:
+            silo_main = await session.scalar(
+                select(ServiceConfig.id)
+                .where(
+                    ServiceConfig.service_type == Service.SILO,
+                    ServiceConfig.is_main.is_(True),
+                    ServiceConfig.enabled.is_(True),
+                )
+                .limit(1)
+            )
+        if silo_main is not None:
+            LOG.info(
+                "Automatic cleanup deferred because Silo lacks full household watch state"
+            )
+            return {
+                "eligible": 0,
+                "waiting": 0,
+                "skipped": 0,
+                "revalidated_out": 0,
+                "playback_unavailable": 0,
+                "deleted": 0,
+                "failed": 0,
+            }
         summary = await _delete_ordinary_cleanup_candidates()
         await _run_storage_pressure_if_enabled()
         return summary

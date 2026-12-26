@@ -8,6 +8,7 @@ class Service(StrEnum):
     JELLYFIN = auto()
     EMBY = auto()
     PLEX = auto()
+    SILO = auto()
     SEERR = auto()
     TAUTULLI = auto()
     TRACEARR = auto()
@@ -24,6 +25,11 @@ class ProtectionRequestStatus(StrEnum):
     PENDING = auto()
     APPROVED = auto()
     DENIED = auto()
+
+
+class LeavingSoonCollectionMembership(StrEnum):
+    ALL_CANDIDATES = auto()
+    SCHEDULED_ONLY = auto()
 
 
 class LeavingSoonCollectionSort(StrEnum):
