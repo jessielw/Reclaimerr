@@ -7,10 +7,14 @@ instead of the default text body, and so does every Email destination when an
 administrator turns on Use for everyone. With no file the email is unchanged, so
 this is strictly opt-in.
 
-Templates use ``{{token}}`` placeholders, filled with HTML-escaped values, and
-``{{#if token}}...{{/if}}`` blocks that are kept only when the token has a value.
-There is no scripting: a template cannot run code or read anything that is not
-listed in ``TOKENS``. The text of the ``<title>`` element is the email subject.
+Templates use ``{{token}}`` placeholders, filled with HTML-escaped values,
+``{{#if token}}...{{/if}}`` blocks that are kept only when the token has a
+value, and ``{{#each items}}...{{/each}}`` blocks that repeat once per entry in
+a batch notification (such as new cleanup candidates). Blocks of the same kind
+cannot be nested (``{{#if}}`` can be used inside or around ``{{#each}}``), and
+there is no scripting: a template cannot run code or read anything outside
+``TOKENS`` and ``ITEM_TOKENS``. The text of the ``<title>`` element is the email
+subject.
 
 An optional ``voices.json`` next to the templates holds a list of
 ``{"headline": ..., "subline": ..., "subject": ...}`` objects. One is picked per
@@ -22,7 +26,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
@@ -33,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.logger import LOG
 from backend.core.settings import settings
-from backend.database.models import Movie
+from backend.database.models import Movie, Series
 
 # every value a template can use
 TOKENS = (
@@ -66,10 +70,30 @@ TOKENS = (
     "headline",
     "subline",
     "voice_subject",
+    "created_count",
+    "created_noun",
+    "reclaimable_size",
+    "shown_count",
+    "extra_count",
+    "extra_noun",
+)
+
+# every value available inside {{#each items}}...{{/each}}
+ITEM_TOKENS = (
+    "title",
+    "year",
+    "media_type",
+    "scope",
+    "size",
+    "size_bytes",
+    "poster_url",
+    "reason",
+    "file_name",
 )
 
 _TOKEN = re.compile(r"\{\{\s*(\w+)\s*\}\}")
 _IF_MARKER = re.compile(r"\{\{(?:#if\s+(\w+)\s*|/if\s*)\}\}")
+_EACH_MARKER = re.compile(r"\{\{(?:#each\s+(\w+)\s*|/each\s*)\}\}")
 _TITLE_OPEN = re.compile(r"<title", re.IGNORECASE)
 _TITLE_CLOSE = re.compile(r"</title>", re.IGNORECASE)
 _SAFE_EVENT = re.compile(r"^[a-z0-9_]+$")
@@ -109,16 +133,20 @@ def _poster_url(path: Any) -> str:
 
     Reclaimerr stores TMDB poster paths, so the image comes from TMDB's CDN (or
     ``EMAIL_POSTER_BASE_URL``) and never from this server, which may not be
-    reachable from the internet. A full URL pointing anywhere else, such as a
-    media server on a private network, is dropped rather than sent as a broken
-    image.
+    reachable from the internet. Any other full URL (case-insensitive scheme,
+    protocol-relative ``//...``, or non-HTTP scheme) is dropped rather than sent
+    as a broken or private-network image.
     """
     text = str(path or "").strip()
     if not text:
         return ""
-    if text.startswith(("http://", "https://")):
-        return text if text.startswith("https://image.tmdb.org/") else ""
-    return f"{settings.email_poster_base_url.rstrip('/')}/{text.lstrip('/')}"
+    lower = text.lower()
+    if lower.startswith("https://image.tmdb.org/"):
+        return text
+    if lower.startswith("//") or "://" in lower or ":" in text.split("/", 1)[0]:
+        return ""
+    base = settings.email_poster_base_url.rstrip("/")
+    return f"{base}/{text.lstrip('/')}" if base else ""
 
 
 def parse_voices(text: str) -> list[dict[str, str]]:
@@ -152,6 +180,51 @@ def _load_voices(directory: Path) -> list[dict[str, str]]:
         return _default_voices()
 
 
+def _media_type_label(media_type: Any) -> str:
+    text = str(media_type or "").strip().lower()
+    if not text:
+        return ""
+    return "TV show" if text == "series" else text.title()
+
+
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    return singular if count == 1 else (plural or f"{singular}s")
+
+
+def _as_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _normalize_item(raw: Mapping[str, Any]) -> dict[str, str]:
+    size_bytes = _as_int(raw.get("size_bytes"))
+    size_text = str(raw.get("size") or "") or _format_bytes(size_bytes)
+    year_raw = raw.get("year")
+    return {
+        "title": str(raw.get("title") or ""),
+        "year": str(year_raw) if year_raw not in (None, "", 0) else "",
+        "media_type": _media_type_label(raw.get("media_type")),
+        "scope": str(raw.get("scope") or ""),
+        "size": size_text,
+        "size_bytes": str(size_bytes) if size_bytes else "",
+        "poster_url": _poster_url(raw.get("poster_url") or raw.get("poster_path")),
+        "reason": str(raw.get("reason") or ""),
+        "file_name": str(raw.get("file_name") or ""),
+    }
+
+
+def build_items(
+    context: Mapping[str, Any] | None, *, max_items: int = 5
+) -> list[dict[str, str]]:
+    """Return normalized item dicts for ``{{#each items}}`` blocks."""
+    ctx = context or {}
+    limit = min(max(int(max_items), 1), 20)
+    raw_items = ctx.get("items")
+    if not isinstance(raw_items, list):
+        return []
+    valid = [item for item in raw_items if isinstance(item, Mapping)]
+    return [_normalize_item(item) for item in valid[:limit]]
+
+
 def build_values(
     *,
     event: str,
@@ -161,6 +234,7 @@ def build_values(
     total_reclaimed_bytes: int | None = None,
     directory: Path | None = None,
     voices: list[dict[str, str]] | None = None,
+    items: Sequence[Mapping[str, str]] | None = None,
 ) -> dict[str, str]:
     """The raw (unescaped) text for every token."""
     ctx = dict(context or {})
@@ -180,7 +254,13 @@ def build_values(
             or getattr(recipient, "username", None)
             or ""
         )
-    media_type = str(ctx.get("media_type") or "")
+    created_count = _as_int(ctx.get("created_count")) or 0
+    reclaimable_bytes = _as_int(ctx.get("total_reclaimable_bytes"))
+    shown_val = _as_int(ctx.get("shown_count"))
+    shown_count = (
+        shown_val if shown_val is not None else (len(items) if items is not None else 0)
+    )
+    extra_count = _as_int(ctx.get("extra_count")) or 0
     values = {
         "event": event,
         "request_id": str(request_id or ""),
@@ -188,7 +268,7 @@ def build_values(
         "actor": str(ctx.get("actor") or ""),
         "media_title": str(ctx.get("media_title") or ""),
         "media_year": str(ctx.get("media_year") or ""),
-        "media_type": "TV show" if media_type == "series" else media_type.title(),
+        "media_type": _media_type_label(ctx.get("media_type")),
         "request_type": str(ctx.get("request_type") or "Deletion"),
         # for {{#if}}: Request approved/declined emails cover protection requests too
         "is_deletion": "" if ctx.get("request_type") == "Protection" else "1",
@@ -212,6 +292,14 @@ def build_values(
         "headline": voice["headline"],
         "subline": voice["subline"],
         "voice_subject": voice["subject"],
+        "created_count": str(created_count) if created_count > 0 else "",
+        "created_noun": (
+            _plural(created_count, "cleanup candidate") if created_count > 0 else ""
+        ),
+        "reclaimable_size": _format_bytes(reclaimable_bytes),
+        "shown_count": str(shown_count) if shown_count > 0 else "",
+        "extra_count": str(extra_count) if extra_count > 0 else "",
+        "extra_noun": _plural(extra_count, "title") if extra_count > 0 else "",
     }
     # the voice lines can use the other tokens, like "{{media_title}} is gone"
     for key in ("headline", "subline", "voice_subject"):
@@ -219,8 +307,10 @@ def build_values(
     return values
 
 
-def render_string(template: str, values: Mapping[str, str], *, html: bool) -> str:
-    """Fill ``template``. Unknown tokens render as nothing."""
+def _render_if_and_tokens(
+    template: str, values: Mapping[str, str], *, html: bool
+) -> str:
+    """Fill ``{{#if}}`` blocks and ``{{token}}`` placeholders."""
 
     def fill(match: re.Match[str]) -> str:
         value = values.get(match.group(1), "")
@@ -244,6 +334,64 @@ def render_string(template: str, values: Mapping[str, str], *, html: bool) -> st
         opening = None
     parts.append(template[previous_end:])
     return _TOKEN.sub(fill, "".join(parts))
+
+
+def render_string(
+    template: str,
+    values: Mapping[str, str],
+    *,
+    html: bool,
+    collections: Mapping[str, Sequence[Mapping[str, str]]] | None = None,
+) -> str:
+    """Fill ``template``. Unknown tokens render as nothing."""
+    if "{{#each" not in template:
+        return _render_if_and_tokens(template, values, html=html)
+
+    active_collections = collections or {}
+    # Non-nested {{#each collection}}...{{/each}}: render each loop into a
+    # sentinel first so outer {{#if}} blocks can wrap {{#each}} without
+    # re-evaluating or double-escaping the rendered item text.
+    rendered_loops: list[str] = []
+    loop_spans: list[tuple[int, int, int]] = []
+    opening: re.Match[str] | None = None
+    for marker in _EACH_MARKER.finditer(template):
+        if marker.group(1) is not None:
+            if opening is None:
+                opening = marker
+            continue
+        if opening is None:
+            continue
+        body = template[opening.end() : marker.start()]
+        loop_out = "".join(
+            _render_if_and_tokens(body, {**values, **item}, html=html)
+            for item in active_collections.get(opening.group(1), ())
+        )
+        loop_spans.append((opening.start(), marker.end(), len(rendered_loops)))
+        rendered_loops.append(loop_out)
+        opening = None
+
+    if not loop_spans:
+        return _render_if_and_tokens(template, values, html=html)
+
+    sentinel_prefix = "\x00each_"
+    while (
+        sentinel_prefix in template
+        or any(sentinel_prefix in v for v in values.values())
+        or any(sentinel_prefix in out for out in rendered_loops)
+    ):
+        sentinel_prefix = "\x00" + sentinel_prefix
+
+    outer_parts: list[str] = []
+    previous_end = 0
+    for start, end, idx in loop_spans:
+        outer_parts.append(template[previous_end:start])
+        outer_parts.append(f"{sentinel_prefix}{idx}\x00")
+        previous_end = end
+    outer_parts.append(template[previous_end:])
+
+    rendered = _render_if_and_tokens("".join(outer_parts), values, html=html)
+    sentinel_re = re.compile(re.escape(sentinel_prefix) + r"(\d+)\x00")
+    return sentinel_re.sub(lambda m: rendered_loops[int(m.group(1))], rendered)
 
 
 def find_template(event: str, directory: Path | None = None) -> Path | None:
@@ -273,15 +421,21 @@ def _title_text(source: str) -> str:
 
 
 def render_template(
-    source: str, values: Mapping[str, str], *, default_subject: str
+    source: str,
+    values: Mapping[str, str],
+    *,
+    default_subject: str,
+    collections: Mapping[str, Sequence[Mapping[str, str]]] | None = None,
 ) -> tuple[str, str]:
     """Return ``(subject, html)`` for a template's source."""
     subject = default_subject
     title = _title_text(source)
     if title:
-        rendered = render_string(title, values, html=False).strip()
+        rendered = render_string(
+            title, values, html=False, collections=collections
+        ).strip()
         subject = re.sub(r"\s+", " ", rendered) or default_subject
-    return subject, render_string(source, values, html=True)
+    return subject, render_string(source, values, html=True, collections=collections)
 
 
 # the fake parts of a preview: dates, reason and error text. The title comes from
@@ -302,6 +456,36 @@ SAMPLE_CONTEXT: dict[str, Any] = {
     "admin_notes": "Fine to remove.",
     "error": "The file is in use by another process.",
     "executed_at": datetime(2026, 11, 20, tzinfo=UTC),
+    "created_count": 7,
+    "total_reclaimable_bytes": 49_600_000_000,
+    "shown_count": 3,
+    "extra_count": 2,
+    "items": [
+        {
+            "title": "Example Movie",
+            "year": 2024,
+            "media_type": "movie",
+            "scope": "",
+            "size_bytes": 14_900_000_000,
+            "reason": "Days since watched > 180 (214)",
+        },
+        {
+            "title": "Example Series",
+            "year": 2022,
+            "media_type": "series",
+            "scope": "S01E01-E03",
+            "size_bytes": 9_600_000_000,
+            "reason": "Not watched in 180 days",
+        },
+        {
+            "title": "Second Feature",
+            "year": 2019,
+            "media_type": "movie",
+            "scope": "",
+            "size_bytes": 11_200_000_000,
+            "reason": "Never watched, added > 90 days ago",
+        },
+    ],
 }
 
 
@@ -314,39 +498,136 @@ def _genre_labels(genres: Any) -> list[str]:
     return names
 
 
-async def sample_context(db: AsyncSession, seed: int = 0) -> dict[str, Any]:
-    """Preview data using a movie from the library, so the preview looks real.
+async def sample_context(
+    db: AsyncSession, seed: int = 0, *, event: str | None = None
+) -> dict[str, Any]:
+    """Preview data using titles from the library, so the preview looks real.
 
-    The same ``seed`` always picks the same movie, so a preview does not change
-    while the template is being edited. Falls back to ``SAMPLE_CONTEXT`` when the
-    library has no movie with a poster.
+    The same ``seed`` always picks the same titles, so a preview does not change
+    while the template is being edited. Falls back to ``SAMPLE_CONTEXT`` when
+    the library has no matching titles with posters.
     """
     # the request id picks the headline from the wording list, so shuffling the
     # preview also shows the other lines
     context = {**SAMPLE_CONTEXT, "request_id": abs(seed) + 1}
-    count = await db.scalar(
+    movie_count = await db.scalar(
         select(func.count()).select_from(Movie).where(Movie.poster_url.is_not(None))
     )
-    if not count:
+    if event != "new_cleanup_candidates":
+        if not movie_count:
+            return context
+        movie = await db.scalar(
+            select(Movie)
+            .where(Movie.poster_url.is_not(None))
+            .order_by(Movie.id)
+            .offset(abs(seed) % movie_count)
+            .limit(1)
+        )
+        if movie is None:
+            return context
+        context.update(
+            media_title=movie.title,
+            media_year=movie.year,
+            poster_path=movie.poster_url,
+            media_size_bytes=movie.size or context["media_size_bytes"],
+            genres=_genre_labels(movie.genres) or context["genres"],
+            overview=movie.overview or context["overview"],
+            tmdb_id=movie.tmdb_id,
+            imdb_id=movie.imdb_id,
+        )
         return context
-    movie = await db.scalar(
-        select(Movie)
-        .where(Movie.poster_url.is_not(None))
-        .order_by(Movie.id)
-        .offset(abs(seed) % count)
-        .limit(1)
+
+    # Batch preview for new_cleanup_candidates: sample movies and series
+    # independently so TV-only libraries still get real posters, and wrap movie
+    # offsets so the preview item count stays stable across seeds.
+    sample_movies: list[Movie] = []
+    if movie_count:
+        offset = abs(seed) % movie_count
+        sample_movies = list(
+            (
+                await db.execute(
+                    select(Movie)
+                    .where(Movie.poster_url.is_not(None))
+                    .order_by(Movie.id)
+                    .offset(offset)
+                    .limit(2)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if len(sample_movies) < 2 and movie_count > 1:
+            wrapped = await db.scalar(
+                select(Movie)
+                .where(Movie.poster_url.is_not(None))
+                .order_by(Movie.id)
+                .limit(1)
+            )
+            if wrapped is not None and wrapped.id != sample_movies[0].id:
+                sample_movies.append(wrapped)
+
+    series_count = await db.scalar(
+        select(func.count()).select_from(Series).where(Series.poster_url.is_not(None))
     )
-    if movie is None:
+    sample_series = (
+        await db.scalar(
+            select(Series)
+            .where(Series.poster_url.is_not(None))
+            .order_by(Series.id)
+            .offset(abs(seed) % series_count)
+            .limit(1)
+        )
+        if series_count
+        else None
+    )
+
+    if not sample_movies and sample_series is None:
         return context
+
+    sample_reasons = [
+        "Days since watched > 180 (214)",
+        "Never watched, added > 90 days ago",
+    ]
+    movie_items: list[dict[str, Any]] = (
+        [
+            {
+                "title": m.title,
+                "year": m.year,
+                "media_type": "movie",
+                "scope": "",
+                "size_bytes": m.size or context["media_size_bytes"],
+                "poster_path": m.poster_url,
+                "reason": sample_reasons[idx % len(sample_reasons)],
+            }
+            for idx, m in enumerate(sample_movies)
+        ]
+        if sample_movies
+        else [dict(SAMPLE_CONTEXT["items"][0])]
+    )
+    series_item: dict[str, Any] = (
+        {
+            "title": sample_series.title,
+            "year": sample_series.year,
+            "media_type": "series",
+            "scope": "S01E01-E03",
+            "size_bytes": 9_600_000_000,
+            "poster_path": sample_series.poster_url,
+            "reason": "Not watched in 180 days",
+        }
+        if sample_series is not None
+        else dict(SAMPLE_CONTEXT["items"][1])
+    )
+    sample_items = [movie_items[0], series_item, *movie_items[1:]]
+    extra_count = 2
+    # 1 candidate per movie + 3 grouped episodes + 2 extra titles beyond max_items
     context.update(
-        media_title=movie.title,
-        media_year=movie.year,
-        poster_path=movie.poster_url,
-        media_size_bytes=movie.size or context["media_size_bytes"],
-        genres=_genre_labels(movie.genres) or context["genres"],
-        overview=movie.overview or context["overview"],
-        tmdb_id=movie.tmdb_id,
-        imdb_id=movie.imdb_id,
+        created_count=len(movie_items) + 3 + extra_count,
+        total_reclaimable_bytes=(
+            sum(int(i["size_bytes"]) for i in sample_items) + 13_900_000_000
+        ),
+        shown_count=len(sample_items),
+        extra_count=extra_count,
+        items=sample_items,
     )
     return context
 
@@ -364,15 +645,23 @@ def render_preview(
     if path is None:
         return None
     source = path.read_text(encoding="utf-8")
+    effective_context = context or SAMPLE_CONTEXT
+    items = build_items(effective_context) if event == "new_cleanup_candidates" else []
     values = build_values(
         event=event,
-        context=context or SAMPLE_CONTEXT,
+        context=effective_context,
         recipient=recipient,
         application_url=application_url,
         total_reclaimed_bytes=1_250_000_000_000,
         directory=directory,
+        items=items,
     )
-    return render_template(source, values, default_subject=event)
+    return render_template(
+        source,
+        values,
+        default_subject=event,
+        collections={"items": items} if event == "new_cleanup_candidates" else None,
+    )
 
 
 # events an admin can write a template for, and the label the UI shows
@@ -385,6 +674,7 @@ TEMPLATE_EVENTS: dict[str, str] = {
     "admin_new_protection_request": "New protection request (admins)",
     "admin_request_cancelled": "Request cancelled (admins)",
     "admin_delete_execution_failed": "Deletion failed (admins)",
+    "new_cleanup_candidates": "New cleanup candidates",
 }
 MAX_TEMPLATE_BYTES = 200_000
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "email_examples"
@@ -455,15 +745,23 @@ def render_source(
     context: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Render unsaved template text with sample data, for the editor preview."""
+    effective_context = context or SAMPLE_CONTEXT
+    items = build_items(effective_context) if event == "new_cleanup_candidates" else []
     values = build_values(
         event=event,
-        context=context or SAMPLE_CONTEXT,
+        context=effective_context,
         recipient=recipient,
         application_url=application_url,
         total_reclaimed_bytes=1_250_000_000_000,
         voices=parse_voices(voices_text) if voices_text else None,
+        items=items,
     )
-    return render_template(source, values, default_subject=event)
+    return render_template(
+        source,
+        values,
+        default_subject=event,
+        collections={"items": items} if event == "new_cleanup_candidates" else None,
+    )
 
 
 def _settings_path() -> Path:

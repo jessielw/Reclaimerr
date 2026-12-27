@@ -37,6 +37,8 @@
     html: string;
   }
 
+  let { onChanged }: { onChanged?: () => void } = $props();
+
   let loading = $state(true);
   let events = $state<TemplateEvent[]>([]);
   let selected = $state("");
@@ -147,6 +149,7 @@
       events = events.map((e) =>
         e.event === selected ? { ...e, custom: true } : e,
       );
+      onChanged?.();
       toast.success("Template saved. New emails for this event will use it.");
     } catch (error) {
       toast.error(`Failed to save template: ${message(error)}`);
@@ -164,6 +167,7 @@
       events = events.map((e) =>
         e.event === selected ? { ...e, custom: false, everyone: false } : e,
       );
+      onChanged?.();
       toast.success("Template removed. This event sends the default email.");
       await refreshPreview();
     } catch (error) {
@@ -177,6 +181,7 @@
       events = events.map((e) =>
         e.event === selected ? { ...e, everyone: enabled } : e,
       );
+      onChanged?.();
       toast.success(
         enabled
           ? "Every Email destination now gets this template for this event."
@@ -281,6 +286,22 @@
       {/each}
     </div>
 
+    {#if selected === "new_cleanup_candidates"}
+      <p class="text-xs text-muted-foreground">
+        Summary tokens: <code>{"{{created_count}}"}</code>,
+        <code>{"{{created_noun}}"}</code>,
+        <code>{"{{reclaimable_size}}"}</code>,
+        <code>{"{{shown_count}}"}</code>, <code>{"{{extra_count}}"}</code>,
+        <code>{"{{extra_noun}}"}</code>. Inside
+        <code>{"{{#each items}}...{{/each}}"}</code>:
+        <code>{"{{title}}"}</code>, <code>{"{{year}}"}</code>,
+        <code>{"{{media_type}}"}</code>, <code>{"{{scope}}"}</code>,
+        <code>{"{{size}}"}</code>, <code>{"{{size_bytes}}"}</code>,
+        <code>{"{{poster_url}}"}</code>, <code>{"{{reason}}"}</code>, and
+        <code>{"{{file_name}}"}</code>.
+      </p>
+    {/if}
+
     <div class="grid gap-4 lg:grid-cols-2">
       <div class="space-y-3">
         <Textarea
@@ -381,8 +402,13 @@
             <Shuffle /> Another title
           </Button>
           <p class="text-xs text-muted-foreground">
-            Shows a movie from your library with made-up dates. Images load from
-            the internet, as they do in a real email.
+            {#if selected === "new_cleanup_candidates"}
+              Shows sample movies and grouped TV episodes from your library.
+              Images load from the internet, as they do in a real email.
+            {:else}
+              Shows a movie from your library with made-up dates. Images load
+              from the internet, as they do in a real email.
+            {/if}
           </p>
         </div>
       </div>

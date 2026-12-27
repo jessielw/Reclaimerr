@@ -8,11 +8,21 @@ from types import SimpleNamespace
 
 import apprise
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.database import Base
-from backend.database.models import Movie
-from backend.enums import NotificationChannel, NotificationType
+from backend.database.models import (
+    Episode,
+    Movie,
+    NotificationSetting,
+    ReclaimCandidate,
+    Season,
+    Series,
+    SMTPSettings,
+    User,
+)
+from backend.enums import MediaType, NotificationChannel, NotificationType, UserRole
 from backend.services import email_templates as et
 from backend.services import notifications
 
@@ -278,7 +288,14 @@ def test_every_shipped_example_renders_with_sample_data(tmp_path):
             event, recipient=SimpleNamespace(display_name="Alex"), directory=tmp_path
         )
 
-        assert "Example Movie" in subject
+        if event == "new_cleanup_candidates":
+            assert "7 new cleanup candidates" in subject
+            assert "Example Movie" in html
+            assert "Example Series" in html
+            assert "S01E01-E03" in html
+            assert "and 2 more titles" in html
+        else:
+            assert "Example Movie" in subject
         assert "{{" not in html, event
         assert ("Sam" if event.startswith("admin_") else "Alex") in html, event
 
@@ -401,3 +418,568 @@ def test_everyone_setting_survives_bad_files_and_unknown_events(tmp_path, monkey
     assert et.events_for_everyone() == {EVENT}
     with pytest.raises(ValueError):
         et.set_event_for_everyone("nope", True)
+
+
+def test_each_block_repeats_escapes_and_supports_nested_if():
+    source = (
+        "<ul>{{#each items}}"
+        "<li>{{title}}{{#if year}} ({{year}}){{/if}} - {{app_url}}</li>"
+        "{{/each}}</ul>"
+    )
+    rendered = et.render_string(
+        source,
+        _values(app_url="https://r.example.com"),
+        html=True,
+        collections={
+            "items": [
+                {"title": "<b>A & B</b>", "year": "2020"},
+                {"title": "C", "year": ""},
+            ]
+        },
+    )
+
+    assert rendered == (
+        "<ul>"
+        "<li>&lt;b&gt;A &amp; B&lt;/b&gt; (2020) - https://r.example.com</li>"
+        "<li>C - https://r.example.com</li>"
+        "</ul>"
+    )
+
+
+def test_each_block_handles_empty_collection_and_unclosed_marker():
+    assert (
+        et.render_string(
+            "pre{{#each items}}<li>{{title}}</li>{{/each}}post",
+            _values(),
+            html=True,
+            collections={"items": []},
+        )
+        == "prepost"
+    )
+    assert (
+        et.render_string(
+            "pre{{#each items}}<li>{{title}}</li>{{/each}}post",
+            _values(),
+            html=True,
+            collections=None,
+        )
+        == "prepost"
+    )
+    assert (
+        et.render_string(
+            "{{#each items}}{{recipient_name}}",
+            _values(recipient_name="Alex"),
+            html=True,
+            collections={"items": [{"title": "Dune"}]},
+        )
+        == "{{#each items}}Alex"
+    )
+
+
+def test_outer_if_can_wrap_each_without_double_interpolating_item_text():
+    source = (
+        "{{#if shown_count}}"
+        "<ul>{{#each items}}<li>{{title}}</li>{{/each}}</ul>"
+        "{{/if}}"
+    )
+    items = [{"title": "Literal {{recipient_name}} & <b>tag</b>"}]
+
+    kept = et.render_string(
+        source,
+        _values(shown_count="1", recipient_name="Alex"),
+        html=True,
+        collections={"items": items},
+    )
+    dropped = et.render_string(
+        source,
+        _values(shown_count="", recipient_name="Alex"),
+        html=True,
+        collections={"items": items},
+    )
+
+    assert kept == "<ul><li>Literal {{recipient_name}} &amp; &lt;b&gt;tag&lt;/b&gt;</li></ul>"
+    assert dropped == ""
+
+
+def test_each_sentinel_cannot_collide_with_values_or_other_loops():
+    bypass = et.render_string(
+        "{{media_title}}{{#if is_protection}}{{#each items}}SECRET{{/each}}{{/if}}",
+        _values(media_title="\x00each_0\x00", is_protection=""),
+        html=True,
+        collections={"items": [{"title": "x"}]},
+    )
+    assert bypass == "\x00each_0\x00"
+
+    two_loops = et.render_string(
+        "{{#each a}}{{title}}{{/each}}|{{#each b}}{{title}}{{/each}}",
+        _values(),
+        html=True,
+        collections={"a": [{"title": "\x00each_1\x00"}], "b": [{"title": "B"}]},
+    )
+    assert two_loops == "\x00each_1\x00|B"
+
+
+def test_poster_url_drops_case_insensitive_protocol_relative_and_other_schemes():
+    assert et._poster_url("HTTP://192.168.1.5:8096/Items/1/Primary") == ""
+    assert et._poster_url("//192.168.1.5:8096/Items/1/Primary") == ""
+    assert et._poster_url("ftp://internal.local/poster.jpg") == ""
+    assert et._poster_url("javascript:alert(1)") == ""
+    assert et._poster_url("HTTPS://image.tmdb.org/t/p/w500/p.jpg").endswith("/p.jpg")
+
+
+def test_new_cleanup_candidates_template_groups_items_and_respects_max_items(
+    monkeypatch, tmp_path
+):
+    (tmp_path / "new_cleanup_candidates.html").write_text(
+        (EXAMPLES / "new_cleanup_candidates.html").read_text(encoding="utf-8")
+    )
+    monkeypatch.setattr(et, "template_dir", lambda: tmp_path)
+
+    context = {
+        "created_count": 4,
+        "total_reclaimable_bytes": 16 * 1024**3,
+        "candidates": [
+            {
+                "media_type": "movie",
+                "media_id": 1,
+                "media_title": "Movie <One>",
+                "media_year": 2018,
+                "poster_path": "/m1.jpg",
+                "estimated_space_bytes": 10 * 1024**3,
+                "reasons": [{"short": ["Old"], "full": ["Days since watched > 180"]}],
+            },
+            {
+                "media_type": "series",
+                "media_id": 2,
+                "media_title": "Show Two",
+                "media_year": 2022,
+                "poster_path": "http://192.168.1.5:8096/private.jpg",
+                "season_number": 1,
+                "episode_number": 1,
+                "estimated_space_bytes": 2 * 1024**3,
+                "reasons": [{"short": ["Unwatched"], "full": ["Unwatched 1"]}],
+            },
+            {
+                "media_type": "series",
+                "media_id": 2,
+                "media_title": "Show Two",
+                "media_year": 2022,
+                "poster_path": "http://192.168.1.5:8096/private.jpg",
+                "season_number": 1,
+                "episode_number": 2,
+                "estimated_space_bytes": 2 * 1024**3,
+                "reasons": [{"short": ["Unwatched"], "full": ["Unwatched 2"]}],
+            },
+            {
+                "media_type": "movie",
+                "media_id": 3,
+                "media_title": "Movie Three",
+                "media_year": 2015,
+                "poster_path": "/m3.jpg",
+                "estimated_space_bytes": 2 * 1024**3,
+                "reasons": [],
+            },
+        ],
+    }
+
+    setting = SimpleNamespace(
+        channel=NotificationChannel.SYSTEM_EMAIL,
+        preferences={
+            "new_cleanup_candidates": {"detail": "template", "max_items": 2}
+        },
+    )
+    rendered = asyncio.run(
+        notifications._compose_email_template(
+            setting=setting,
+            notification_type=NotificationType.NEW_CLEANUP_CANDIDATES,
+            context=context,
+            application_url="https://reclaimerr.example.com/",
+            recipient=SimpleNamespace(display_name="Alex"),
+        )
+    )
+
+    assert rendered is not None
+    subject, html, fmt = rendered
+    assert fmt is apprise.NotifyFormat.HTML
+    assert subject == "4 new cleanup candidates (16.0 GB reclaimable)"
+    assert "Movie &lt;One&gt;" in html
+    assert "https://image.tmdb.org/t/p/w342/m1.jpg" in html
+    assert "Days since watched &gt; 180" in html
+    assert "Show Two" in html and "S01E01-E02" in html and "4.0 GB" in html
+    assert "192.168.1.5" not in html
+    assert "Movie Three" not in html
+    assert "and 1 more title" in html
+    assert "https://reclaimerr.example.com/#/candidates" in html
+    assert "{{" not in html
+
+    # Missing <title> falls back to the caller's notification title
+    (tmp_path / "new_cleanup_candidates.html").write_text("<p>{{created_count}}</p>")
+    no_title = asyncio.run(
+        notifications._compose_email_template(
+            setting=setting,
+            notification_type=NotificationType.NEW_CLEANUP_CANDIDATES,
+            context=context,
+            application_url=None,
+            recipient=SimpleNamespace(display_name="Alex"),
+            fallback_title="New Cleanup Candidates Found",
+        )
+    )
+    assert no_title is not None and no_title[0] == "New Cleanup Candidates Found"
+
+    # Apprise destinations still ignore email templates
+    apprise_setting = SimpleNamespace(
+        channel=NotificationChannel.APPRISE,
+        preferences={
+            "new_cleanup_candidates": {"detail": "template", "max_items": 2}
+        },
+    )
+    assert (
+        asyncio.run(
+            notifications._compose_email_template(
+                setting=apprise_setting,
+                notification_type=NotificationType.NEW_CLEANUP_CANDIDATES,
+                context=context,
+                application_url=None,
+                recipient=None,
+            )
+        )
+        is None
+    )
+
+
+def test_new_cleanup_candidates_accepts_template_detail_preference():
+    from backend.models.settings import normalize_notification_preferences
+
+    prefs = normalize_notification_preferences(
+        {"new_cleanup_candidates": {"detail": "template", "max_items": 12}}
+    )
+    assert prefs["new_cleanup_candidates"] == {"detail": "template", "max_items": 12}
+
+
+@pytest.mark.anyio
+async def test_sample_context_includes_movie_and_grouped_tv_episodes():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as db:
+        # Series-only DB still supplies real series poster in cleanup preview
+        db.add(Series(title="Beta Show", tmdb_id=20, year=2023, poster_url="/s.jpg"))
+        await db.commit()
+        tv_only = await et.sample_context(db, seed=0, event="new_cleanup_candidates")
+
+        db.add_all(
+            [
+                Movie(title="Alpha Film", tmdb_id=10, year=2020, poster_url="/m1.jpg"),
+                Movie(title="Gamma Film", tmdb_id=11, year=2021, poster_url="/m2.jpg"),
+            ]
+        )
+        await db.commit()
+        ctx_first = await et.sample_context(db, seed=0, event="new_cleanup_candidates")
+        ctx_wrap = await et.sample_context(db, seed=1, event="new_cleanup_candidates")
+    await engine.dispose()
+
+    tv_items = et.build_items(tv_only)
+    assert any(
+        i["title"] == "Beta Show"
+        and i["scope"] == "S01E01-E03"
+        and i["poster_url"] == "https://image.tmdb.org/t/p/w342/s.jpg"
+        for i in tv_items
+    )
+
+    items_first = et.build_items(ctx_first)
+    items_wrap = et.build_items(ctx_wrap)
+    assert len(items_first) == 3 and len(items_wrap) == 3
+    assert {i["title"] for i in items_wrap} == {"Alpha Film", "Gamma Film", "Beta Show"}
+    assert ctx_first["extra_count"] == 2
+
+
+@pytest.mark.anyio
+async def test_build_cleanup_context_end_to_end_sanitizes_posters(
+    monkeypatch, tmp_path
+):
+    from contextlib import asynccontextmanager
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def fake_async_db():
+        async with factory() as session:
+            yield session
+
+    async with factory() as db:
+        movie = Movie(
+            title="Public Poster Film",
+            tmdb_id=101,
+            year=2020,
+            poster_url="/tmdb_movie.jpg",
+        )
+        show = Series(
+            title="Private Poster Show",
+            tmdb_id=202,
+            year=2023,
+            poster_url="http://192.168.1.5:8096/Items/1/Primary",
+        )
+        db.add_all([movie, show])
+        await db.flush()
+        season = Season(series_id=show.id, season_number=1)
+        db.add(season)
+        await db.flush()
+        ep1 = Episode(season_id=season.id, episode_number=1)
+        ep2 = Episode(season_id=season.id, episode_number=2)
+        db.add_all([ep1, ep2])
+        await db.flush()
+        c1 = ReclaimCandidate(
+            media_type=MediaType.MOVIE,
+            movie_id=movie.id,
+            matched_rule_ids=[1],
+            matched_criteria={},
+            reason="Old",
+            estimated_space_bytes=8 * 1024**3,
+            reason_data=[{"text": "Old"}],
+        )
+        c2 = ReclaimCandidate(
+            media_type=MediaType.SERIES,
+            series_id=show.id,
+            season_id=season.id,
+            episode_id=ep1.id,
+            matched_rule_ids=[1],
+            matched_criteria={},
+            reason="Unwatched",
+            estimated_space_bytes=2 * 1024**3,
+            reason_data=[{"text": "Unwatched"}],
+        )
+        c3 = ReclaimCandidate(
+            media_type=MediaType.SERIES,
+            series_id=show.id,
+            season_id=season.id,
+            episode_id=ep2.id,
+            matched_rule_ids=[1],
+            matched_criteria={},
+            reason="Unwatched",
+            estimated_space_bytes=2 * 1024**3,
+            reason_data=[{"text": "Unwatched"}],
+        )
+        db.add_all([c1, c2, c3])
+        await db.commit()
+        ids = [c1.id, c2.id, c3.id]
+
+    monkeypatch.setattr(notifications, "async_db", fake_async_db)
+    monkeypatch.setattr(et, "template_dir", lambda: tmp_path)
+    context = await notifications.build_cleanup_notification_context(ids)
+    await engine.dispose()
+
+    # Private media-server URLs must never leak into the shared context/JSON payload
+    for cand in context["candidates"]:
+        assert "192.168.1.5" not in str(cand.get("poster_path") or "")
+
+    (tmp_path / "new_cleanup_candidates.html").write_text(
+        (EXAMPLES / "new_cleanup_candidates.html").read_text(encoding="utf-8")
+    )
+    setting = SimpleNamespace(
+        channel=NotificationChannel.SYSTEM_EMAIL,
+        preferences={"new_cleanup_candidates": {"detail": "template", "max_items": 5}},
+    )
+    rendered = await notifications._compose_email_template(
+        setting=setting,
+        notification_type=NotificationType.NEW_CLEANUP_CANDIDATES,
+        context=context,
+        application_url="https://reclaimerr.example.com/",
+        recipient=SimpleNamespace(display_name="Alex"),
+        fallback_title="New Cleanup Candidates Found",
+    )
+    assert rendered is not None
+    subject, html, _ = rendered
+    assert subject == "3 new cleanup candidates (12.0 GB reclaimable)"
+    assert "https://image.tmdb.org/t/p/w342/tmdb_movie.jpg" in html
+    assert "Private Poster Show" in html and "S01E01-E02" in html
+    assert "192.168.1.5" not in html
+
+
+@pytest.mark.anyio
+async def test_new_cleanup_candidates_delivery_limit_escaping_and_fallback(
+    monkeypatch, tmp_path
+):
+    from contextlib import asynccontextmanager
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def fake_async_db():
+        async with factory() as session:
+            yield session
+
+    async with factory() as db:
+        admin = User(
+            username="admin",
+            password_hash="h",
+            role=UserRole.ADMIN,
+            email="admin@example.com",
+            is_active=True,
+        )
+        db.add(admin)
+        await db.flush()
+        db.add(
+            SMTPSettings(
+                enabled=True,
+                host="smtp.example.com",
+                port=587,
+                security="starttls",
+                from_address="reclaimerr@example.com",
+                from_name="Reclaimerr",
+            )
+        )
+        db.add(
+            NotificationSetting(
+                user_id=admin.id,
+                enabled=True,
+                name="Email",
+                channel=NotificationChannel.SYSTEM_EMAIL,
+                new_cleanup_candidates=True,
+                preferences={
+                    "new_cleanup_candidates": {"detail": "template", "max_items": 2}
+                },
+            )
+        )
+        await db.commit()
+
+    delivered: list[dict[str, object]] = []
+
+    async def fake_send_notification(**kwargs):
+        delivered.append(kwargs)
+        return True
+
+    monkeypatch.setattr(notifications, "async_db", fake_async_db)
+    monkeypatch.setattr(notifications, "send_notification", fake_send_notification)
+    monkeypatch.setattr(et, "template_dir", lambda: tmp_path)
+
+    context = {
+        "created_count": 4,
+        "total_reclaimable_bytes": 16 * 1024**3,
+        "candidates": [
+            {
+                "media_type": "movie",
+                "media_id": 1,
+                "media_title": "<script>Bad & Title</script>",
+                "media_year": 2021,
+                "poster_path": None,
+                "estimated_space_bytes": 10 * 1024**3,
+                "reasons": [{"short": ["Old"], "full": ["Days > 180 & unwatched"]}],
+            },
+            {
+                "media_type": "series",
+                "media_id": 2,
+                "media_title": "Grouped Show",
+                "media_year": 2022,
+                "poster_path": "/show.jpg",
+                "season_number": 1,
+                "episode_number": 1,
+                "estimated_space_bytes": 2 * 1024**3,
+                "reasons": [{"short": ["Unwatched"], "full": ["Unwatched 1"]}],
+            },
+            {
+                "media_type": "series",
+                "media_id": 2,
+                "media_title": "Grouped Show",
+                "media_year": 2022,
+                "poster_path": "/show.jpg",
+                "season_number": 1,
+                "episode_number": 2,
+                "estimated_space_bytes": 2 * 1024**3,
+                "reasons": [{"short": ["Unwatched"], "full": ["Unwatched 2"]}],
+            },
+            {
+                "media_type": "movie",
+                "media_id": 3,
+                "media_title": "Trimmed Movie",
+                "media_year": 2015,
+                "poster_path": "/trimmed.jpg",
+                "estimated_space_bytes": 2 * 1024**3,
+                "reasons": [],
+            },
+        ],
+    }
+
+    # 1. With a saved template: HTML format, escaping, missing poster handled, max_items=2
+    template_path = tmp_path / "new_cleanup_candidates.html"
+    template_path.write_text(
+        (EXAMPLES / "new_cleanup_candidates.html").read_text(encoding="utf-8")
+    )
+    result = await notifications.notify_all_users(
+        notification_type=NotificationType.NEW_CLEANUP_CANDIDATES,
+        title="New Cleanup Candidates Found",
+        message="There are 4 new cleanup candidates",
+        context=context,
+    )
+    assert result == {"sent": 1, "failed": 0}
+    assert len(delivered) == 1
+    first = delivered[0]
+    assert first["body_format"] is apprise.NotifyFormat.HTML
+    html_body = str(first["message"])
+    assert "&lt;script&gt;Bad &amp; Title&lt;/script&gt;" in html_body
+    assert "<script>" not in html_body
+    assert "Days &gt; 180 &amp; unwatched" in html_body
+    assert "Grouped Show" in html_body and "S01E01-E02" in html_body
+    assert "https://image.tmdb.org/t/p/w342/show.jpg" in html_body
+    assert "Trimmed Movie" not in html_body
+    assert "and 1 more title" in html_body
+
+    # 2. Use for everyone overrides a non-template dropdown while keeping max_items
+    async with factory() as db:
+        row = (
+            await db.execute(select(NotificationSetting))
+        ).scalars().one()
+        row.preferences = {
+            "new_cleanup_candidates": {"detail": "top_n_summary", "max_items": 1}
+        }
+        await db.commit()
+    et.set_event_for_everyone("new_cleanup_candidates", True)
+    delivered.clear()
+    forced = await notifications.notify_all_users(
+        notification_type=NotificationType.NEW_CLEANUP_CANDIDATES,
+        title="New Cleanup Candidates Found",
+        message="There are 4 new cleanup candidates",
+        context=context,
+    )
+    assert forced == {"sent": 1, "failed": 0}
+    assert delivered[0]["body_format"] is apprise.NotifyFormat.HTML
+    forced_html = str(delivered[0]["message"])
+    assert "&lt;script&gt;Bad &amp; Title&lt;/script&gt;" in forced_html
+    assert "Grouped Show" not in forced_html
+    assert "and 2 more titles" in forced_html
+    et.set_event_for_everyone("new_cleanup_candidates", False)
+
+    # 3. Without a saved template: falls back to the default Markdown digest
+    async with factory() as db:
+        row = (
+            await db.execute(select(NotificationSetting))
+        ).scalars().one()
+        row.preferences = {
+            "new_cleanup_candidates": {"detail": "template", "max_items": 2}
+        }
+        await db.commit()
+    template_path.unlink()
+    delivered.clear()
+    fallback = await notifications.notify_all_users(
+        notification_type=NotificationType.NEW_CLEANUP_CANDIDATES,
+        title="New Cleanup Candidates Found",
+        message="There are 4 new cleanup candidates",
+        context=context,
+    )
+    await engine.dispose()
+
+    assert fallback == {"sent": 1, "failed": 0}
+    assert len(delivered) == 1
+    second = delivered[0]
+    assert second["body_format"] is apprise.NotifyFormat.MARKDOWN
+    md_body = str(second["message"])
+    assert "reclaimable" in md_body
+    assert "Grouped Show" in md_body
+    assert "Trimmed Movie" not in md_body
+    assert "and 1 more title" in md_body

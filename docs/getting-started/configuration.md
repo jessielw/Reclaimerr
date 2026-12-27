@@ -38,11 +38,11 @@ Email notifications are configured under Settings - Notifications, in the **Emai
 
 ### Custom email templates
 
-By default an email is the same short text as the other notification channels. To send your own HTML instead, put a file named after the event in `<data dir>/templates/email/`, for example `delete_request_execution_succeeded.html`. The event's detail dropdown on an **Email** destination then offers a **Template** choice next to Compact and Standard, and a destination that picks it receives the template. Nothing changes for destinations that keep Compact or Standard, and only **Email** destinations are affected.
+By default an email is the same short text as the other notification channels. To send your own HTML instead, put a file named after the event in `<data dir>/templates/email/`, for example `delete_request_execution_succeeded.html`. The event's detail dropdown on an **Email** destination then offers a **Template** choice alongside the built-in detail modes (for **New Cleanup Candidates**, the `max items` setting still limits how many grouped titles are included, including when **Use for everyone** is enabled). Nothing changes for destinations that keep a non-template mode, and only **Email** destinations are affected.
 
 To use a template for everyone without asking each person to change their dropdown, turn on **Use for everyone** for the event in the editor. Every Email destination then receives the template for that event, whatever its dropdown says, and the dropdown shows **Template (set by admin)**. The choice is stored in `settings.json` next to the templates.
 
-Templates are plain HTML with `{{token}}` placeholders. Values are HTML-escaped, a token with no value renders as nothing, and `{{#if token}}...{{/if}}` keeps its content only when the token has a value (blocks cannot be nested). The text of the `<title>` element is the subject line, and it can use tokens too. There is no scripting, so a template can only use the values below.
+Templates are plain HTML with `{{token}}` placeholders. Values are HTML-escaped, a token with no value renders as nothing, `{{#if token}}...{{/if}}` keeps its content only when the token has a value, and `{{#each items}}...{{/each}}` repeats its content for each entry in a batch notification such as **New Cleanup Candidates** (blocks of the same kind cannot be nested, while `{{#if}}` can be used inside or around `{{#each}}`). The text of the `<title>` element is the subject line, and it can use tokens too. There is no scripting, so a template can only use the values below.
 
 | Token | Value |
 | --- | --- |
@@ -61,10 +61,15 @@ Templates are plain HTML with `{{token}}` placeholders. Values are HTML-escaped,
 | `app_url` | Your Reclaimerr URL, when one is set |
 | `request_id`, `event` | The delete request ID and the event name |
 | `headline`, `subline`, `voice_subject` | One entry from `voices.json`, see below |
+| `created_count`, `created_noun` | Number of newly matched cleanup candidates and singular/plural label (`cleanup candidate` or `cleanup candidates`) |
+| `reclaimable_size` | Formatted total reclaimable space across the newly matched candidates |
+| `shown_count`, `extra_count`, `extra_noun` | Number of grouped titles rendered in `items`, and the remaining count beyond `max_items` (empty when zero) with `title` or `titles` |
+
+Inside `{{#each items}}...{{/each}}`, each entry also provides `title`, `year`, `media_type`, `scope`, `size`, `size_bytes`, `poster_url`, `reason`, and `file_name`. Outer tokens such as `app_url` remain available inside the loop, while matching item keys (`media_type`, `scope`, `size`, `size_bytes`, `poster_url`, `reason`) shadow the outer values.
 
 Images must be reachable by the recipient, so use public `https://` URLs. Email clients do not load images from a private address. `poster_url` always points at TMDB's image CDN, which works even when Reclaimerr itself is not reachable from the internet; set `EMAIL_POSTER_BASE_URL` to use your own image proxy instead. A media server URL on a private network is never used, and the poster is left out.
 
-There is a starter template for each supported event (deletion completed, deletion failed, request approved, request declined, and the administrator emails for new delete requests, new protection requests, cancellations and failed deletions) in `backend/email_examples/` in the repository, and the editor offers them as a starting point.
+There is a starter template for each supported event (new cleanup candidates, deletion completed, deletion failed, request approved, request declined, and the administrator emails for new delete requests, new protection requests, cancellations and failed deletions) in `backend/email_examples/` in the repository, and the editor offers them as a starting point.
 
 #### Varied wording
 
