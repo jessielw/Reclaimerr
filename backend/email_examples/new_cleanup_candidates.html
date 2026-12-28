@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- The title is the subject line. Placeholders in double curly braces are filled in for each email. -->
+<title>{{#if created_count}}{{created_count}} new {{created_noun}}{{/if}}{{#if reclaimable_size}} ({{reclaimable_size}} reclaimable){{/if}}</title>
+</head>
+<body style="margin:0;padding:0;background:#0f1115">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#0f1115;padding:24px 12px"><tr><td align="center">
+<table width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#181b21;border-radius:14px;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif">
+  <tr><td style="padding:20px 26px;border-bottom:1px solid #2a2d33;color:#e8eaed;font-size:17px;font-weight:600">
+    <!-- Replace this logo and name with your own header image or text. -->
+    <img src="https://raw.githubusercontent.com/jessielw/Reclaimerr/main/public/logo.png" width="30" height="30" alt="" style="vertical-align:middle;width:30px;height:30px"> Reclaimerr
+  </td></tr>
+  <tr><td style="padding:20px 26px 0;color:#fbbf24;font-size:12px;letter-spacing:.08em;text-transform:uppercase">Cleanup scan</td></tr>
+  {{#if created_count}}<tr><td style="padding:6px 26px 0;color:#fff;font-size:22px;font-weight:600">{{created_count}} new {{created_noun}}</td></tr>{{/if}}
+  {{#if reclaimable_size}}<tr><td style="padding:4px 26px 0;color:#4ade80;font-size:16px;font-weight:600">{{reclaimable_size}} reclaimable</td></tr>{{/if}}
+  <tr><td style="padding:8px 26px 0;color:#9aa0a6;font-size:15px;line-height:1.5">Hi {{recipient_name}}, the latest cleanup scan matched the titles below.</td></tr>
+  <tr><td style="padding:18px 26px 6px">
+    <table cellpadding="0" cellspacing="0" width="100%">
+      {{#each items}}
+      <tr>
+        <td style="padding:12px 0;border-top:1px solid #2a2d33">
+          <table cellpadding="0" cellspacing="0" width="100%"><tr>
+            {{#if poster_url}}<td width="56" valign="top" style="padding-right:14px"><img src="{{poster_url}}" width="56" alt="" style="display:block;border-radius:6px;width:56px;height:auto"></td>{{/if}}
+            <td valign="top">
+              <div style="color:#fff;font-size:15px;font-weight:600;line-height:1.3">{{title}}{{#if year}} <span style="color:#8a8f98;font-weight:400">({{year}})</span>{{/if}}</div>
+              <div style="color:#8a8f98;font-size:12px;margin-top:3px">{{media_type}}{{#if scope}} &middot; {{scope}}{{/if}}</div>
+              {{#if reason}}<div style="color:#9aa0a6;font-size:12px;line-height:1.4;margin-top:5px">{{reason}}</div>{{/if}}
+            </td>
+            {{#if size}}<td valign="top" align="right" style="padding-left:12px;white-space:nowrap;color:#e8eaed;font-size:13px;font-weight:600">{{size}}</td>{{/if}}
+          </tr></table>
+        </td>
+      </tr>
+      {{/each}}
+    </table>
+    {{#if extra_count}}<p style="color:#8a8f98;font-size:13px;margin:12px 0 0">and {{extra_count}} more {{extra_noun}}</p>{{/if}}
+  </td></tr>
+  {{#if app_url}}
+  <tr><td style="padding:16px 26px 4px">
+    <a href="{{app_url}}/#/candidates" style="display:inline-block;padding:9px 16px;background:#5b8def;color:#fff;font-size:14px;font-weight:600;text-decoration:none;border-radius:6px">View cleanup candidates</a>
+  </td></tr>
+  {{/if}}
+  <tr><td style="padding:16px 26px 24px;color:#6b7078;font-size:12px">
+    Sent by Reclaimerr.
+  </td></tr>
+</table>
+</td></tr></table>
+</body>
+</html>

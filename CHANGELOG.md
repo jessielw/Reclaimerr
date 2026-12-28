@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **New Cleanup Candidates** emails now support custom HTML templates with a starter design and live preview. Use `{{#each items}}...{{/each}}` to show grouped titles with posters, reclaimable sizes, scopes, and matched reasons. The destination's **Max items** setting still limits how many titles appear. (#612)
+
 ## [0.6.32] - 2026-12-26
 
 ### Added

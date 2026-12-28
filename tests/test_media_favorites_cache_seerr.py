@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -46,8 +47,8 @@ def test_seerr_client_get_user_watchlist_paginates_and_filters(monkeypatch) -> N
         pages: dict[int, dict[str, Any]] = {
             1: {
                 "page": 1,
-                "totalPages": 2,
-                "totalResults": 4,
+                "totalPages": 3,
+                "totalResults": 41,
                 "results": [
                     {"tmdbId": 101, "mediaType": "movie", "title": "Movie A"},
                     {"tmdbId": 202, "mediaType": "tv", "title": "Show B"},
@@ -57,8 +58,14 @@ def test_seerr_client_get_user_watchlist_paginates_and_filters(monkeypatch) -> N
             },
             2: {
                 "page": 2,
-                "totalPages": 2,
-                "totalResults": 4,
+                "totalPages": 3,
+                "totalResults": 41,
+                "results": [],
+            },
+            3: {
+                "page": 3,
+                "totalPages": 3,
+                "totalResults": 41,
                 "results": [
                     {"tmdbId": 103, "mediaType": "movie", "title": "Movie C"},
                     {"tmdbId": 101, "mediaType": "movie", "title": "Duplicate"},
@@ -83,8 +90,11 @@ def test_seerr_client_get_user_watchlist_paginates_and_filters(monkeypatch) -> N
             return 200, pages[page]
 
         monkeypatch.setattr(SeerrClient, "_make_request", fake_request)
-        grouped = await client.get_user_watchlist(4)
-        assert seen_pages == [1, 2]
+        try:
+            grouped = await client.get_user_watchlist(4)
+        finally:
+            await client.session.close()
+        assert seen_pages == [1, 2, 3]
         assert grouped == {
             MediaType.MOVIE: {101, 103},
             MediaType.SERIES: {202},
@@ -210,8 +220,10 @@ def test_refresh_snapshot_imports_seerr_watchlists_and_coexists_with_plex(
     asyncio.run(run())
 
 
-def test_refresh_snapshot_seerr_preserves_stale_rows_on_per_user_error(
+@pytest.mark.parametrize("failed_total_pages", [None, 0, 101])
+def test_refresh_snapshot_seerr_preserves_stale_rows_on_incomplete_watchlist(
     monkeypatch,
+    failed_total_pages: int | None,
 ) -> None:
     async def run() -> None:
         engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
@@ -256,15 +268,30 @@ def test_refresh_snapshot_seerr_preserves_stale_rows_on_per_user_error(
                     ),
                 ]
 
-            async def fake_seerr_watchlist(
-                self: SeerrClient, user_id: int
-            ) -> dict[MediaType, set[int]]:
-                if user_id == 2:
-                    raise RuntimeError("upstream timeout")
-                return {MediaType.MOVIE: {555}, MediaType.SERIES: set()}
+            async def fake_request(
+                self: SeerrClient, method: str, endpoint: str, **kwargs: Any
+            ) -> tuple[int, dict[str, Any]]:
+                assert method == "GET"
+                assert kwargs["params"] == {"page": 1}
+                if endpoint == "user/2/watchlist":
+                    if failed_total_pages is None:
+                        raise RuntimeError("upstream timeout")
+                    return 200, {
+                        "totalPages": failed_total_pages,
+                        "results": (
+                            [{"tmdbId": 888, "mediaType": "movie"}]
+                            if failed_total_pages
+                            else []
+                        ),
+                    }
+                assert endpoint == "user/1/watchlist"
+                return 200, {
+                    "totalPages": 1,
+                    "results": [{"tmdbId": 555, "mediaType": "movie"}],
+                }
 
             monkeypatch.setattr(SeerrClient, "get_all_users", fake_seerr_users)
-            monkeypatch.setattr(SeerrClient, "get_user_watchlist", fake_seerr_watchlist)
+            monkeypatch.setattr(SeerrClient, "_make_request", fake_request)
 
             cache = favorites_cache_module.MediaFavoritesSnapshotCache()
             ok, error = await cache.refresh_snapshot(all_servers=[seerr])

@@ -210,7 +210,10 @@ def normalize_notification_preferences(
     cleanup_raw = preferences.get(cleanup_key)
     if isinstance(cleanup_raw, dict):
         detail = str(cleanup_raw.get("detail") or "").strip().lower()
-        if detail in {"count_only", "top_n_summary", "top_n_with_reasons"}:
+        allowed_cleanup = {"count_only", "top_n_summary", "top_n_with_reasons"} | (
+            {"template"} if cleanup_key in TEMPLATE_EVENTS else set()
+        )
+        if detail in allowed_cleanup:
             normalized[cleanup_key]["detail"] = detail
         max_items_raw = cleanup_raw.get("max_items")
         try:

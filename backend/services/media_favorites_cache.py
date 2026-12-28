@@ -21,6 +21,7 @@ from backend.services.emby import EmbyService
 from backend.services.jellyfin import JellyfinService
 from backend.services.plex import PlexService
 from backend.services.seerr import SeerrClient
+from backend.services.silo import SiloClient
 from backend.user_types import MEDIA_SERVERS
 
 _PLEX_WATCHLIST_ENDPOINT = (
@@ -113,7 +114,7 @@ class MediaFavoritesSnapshotCache:
         *,
         all_servers: list[ServiceConfig] | None = None,
     ) -> tuple[bool, str | None]:
-        """Refresh favorites rows from Emby/Jellyfin and Plex watchlists."""
+        """Refresh favorites rows from Emby, Jellyfin, Plex, Seerr, and Silo."""
         async with self._refresh_lock:
             try:
                 async with async_db() as session:
@@ -130,6 +131,9 @@ class MediaFavoritesSnapshotCache:
                     supported_plex = [
                         cfg for cfg in servers if cfg.service_type is Service.PLEX
                     ]
+                    supported_silo = [
+                        cfg for cfg in servers if cfg.service_type is Service.SILO
+                    ]
                     # Callers such as sync_media() pass MEDIA_SERVERS only, so
                     # always load enabled Seerr configs from DB unless the caller
                     # already included Seerr configs in all_servers.
@@ -141,15 +145,14 @@ class MediaFavoritesSnapshotCache:
                         and cfg.base_url
                         and cfg.api_key
                     ]
-                    supported_seerr = (
-                        explicit_seerr
-                        if explicit_seerr
-                        else list(await self._get_configured_seerr_servers(session))
+                    supported_seerr = explicit_seerr or (
+                        await self._get_configured_seerr_servers(session)
                     )
 
                     if (
                         not supported_emby_or_jellyfin
                         and not supported_plex
+                        and not supported_silo
                         and not supported_seerr
                     ):
                         await session.execute(sql_delete(MediaFavorite))
@@ -217,6 +220,16 @@ class MediaFavoritesSnapshotCache:
                         if did_refresh:
                             refreshed_sources += 1
 
+                    for config in supported_silo:
+                        did_refresh = (
+                            await self._refresh_silo_favorites_snapshot_for_config(
+                                session,
+                                config=config,
+                            )
+                        )
+                        if did_refresh:
+                            refreshed_sources += 1
+
                     for config in supported_seerr:
                         did_refresh = (
                             await self._refresh_seerr_watchlist_snapshot_for_config(
@@ -227,21 +240,20 @@ class MediaFavoritesSnapshotCache:
                         if did_refresh:
                             refreshed_sources += 1
 
-                    # Prune stale Service.SEERR rows belonging to disabled configs.
-                    active_seerr_ids = [cfg.id for cfg in supported_seerr]
-                    if active_seerr_ids:
-                        await session.execute(
-                            sql_delete(MediaFavorite).where(
-                                MediaFavorite.source_service == Service.SEERR,
-                                MediaFavorite.source_service_config_id.notin_(
-                                    active_seerr_ids
-                                ),
-                            )
+                    # The supplied refresh list may cover only some active configs.
+                    for source in (Service.SILO, Service.SEERR):
+                        active_ids = select(ServiceConfig.id).where(
+                            ServiceConfig.service_type == source,
+                            ServiceConfig.enabled.is_(True),
+                            ServiceConfig.base_url.isnot(None),
+                            ServiceConfig.api_key.isnot(None),
                         )
-                    else:
                         await session.execute(
                             sql_delete(MediaFavorite).where(
-                                MediaFavorite.source_service == Service.SEERR
+                                MediaFavorite.source_service == source,
+                                MediaFavorite.source_service_config_id.not_in(
+                                    active_ids
+                                ),
                             )
                         )
                     await session.commit()
@@ -306,6 +318,9 @@ class MediaFavoritesSnapshotCache:
                     for cfg in servers
                     if cfg.service_type in {Service.EMBY, Service.JELLYFIN}
                 ]
+                supported_silo = [
+                    cfg for cfg in servers if cfg.service_type is Service.SILO
+                ]
 
             for config in supported:
                 client = self._build_media_service_from_config(config)
@@ -337,6 +352,39 @@ class MediaFavoritesSnapshotCache:
                         }
                         merged[normalized] = entry
                     entry["sources"].add(source_name)
+
+            for config in supported_silo:
+                client = self._build_media_service_from_config(config)
+                if not isinstance(client, SiloClient):
+                    continue
+                try:
+                    accounts = await client.get_accounts()
+                except Exception as exc:
+                    had_fetch_error = True
+                    LOG.warning(
+                        f"Favorites users lookup failed for {config.service_type} "
+                        f"(config_id={config.id}): {exc}"
+                    )
+                    continue
+                finally:
+                    await client.close()
+
+                for account in accounts:
+                    if account.get("enabled") is False:
+                        continue
+                    raw_name = account.get("username")
+                    username = raw_name.strip() if isinstance(raw_name, str) else ""
+                    normalized = self._normalize_username(username)
+                    if not normalized:
+                        continue
+                    entry = merged.get(normalized)
+                    if entry is None:
+                        entry = {
+                            "username": username,
+                            "sources": set(),
+                        }
+                        merged[normalized] = entry
+                    entry["sources"].add(Service.SILO.value)
 
             async with async_db() as session:
                 plex_identities = (
@@ -413,9 +461,6 @@ class MediaFavoritesSnapshotCache:
             entry["items"].add((media_type, tmdb_id))
             if source_service is not None:
                 entry["sources"].add(str(source_service.value))
-        for entry in snapshot_entries.values():
-            entry["count"] = len(entry.pop("items"))
-
         merged_keys = set(live_users.keys()) | set(snapshot_entries.keys())
         output: list[dict[str, Any]] = []
         for key in merged_keys:
@@ -428,7 +473,7 @@ class MediaFavoritesSnapshotCache:
                 set((live or {}).get("sources", set()))
                 | set((snap or {}).get("sources", set()))
             )
-            favorites_count = int((snap or {}).get("count", 0))
+            favorites_count = len((snap or {}).get("items", ()))
             output.append(
                 {
                     "username": username,
@@ -937,10 +982,200 @@ class MediaFavoritesSnapshotCache:
     def _normalize_username(value: str) -> str:
         return value.strip().lower()
 
+    async def _refresh_silo_favorites_snapshot_for_config(
+        self,
+        session: AsyncSession,
+        *,
+        config: ServiceConfig,
+    ) -> bool:
+        """Refresh favorites snapshot rows for a Silo config across all accounts and profiles."""
+        client = self._build_media_service_from_config(config)
+        if not isinstance(client, SiloClient):
+            return False
+        try:
+            try:
+                capabilities = await client.get_admin_users_capabilities()
+            except Exception as exc:
+                LOG.warning(
+                    f"Silo admin user capabilities check failed for {config.service_type} "
+                    f"(config_id={config.id}): {exc}"
+                )
+                return False
+            if capabilities.get("profile_catalog") is not True:
+                LOG.warning(
+                    f"Silo server does not advertise profile_catalog capability "
+                    f"(config_id={config.id}); keeping existing favorites rows"
+                )
+                return False
+
+            try:
+                accounts = await client.get_accounts()
+            except Exception as exc:
+                LOG.warning(
+                    f"Favorites snapshot refresh failed for {config.service_type} "
+                    f"(config_id={config.id}): {exc}"
+                )
+                return False
+
+            aggregated: dict[str, tuple[str, dict[MediaType, set[int]]]] = {}
+            failed_usernames: set[str] = set()
+            seen_account_ids: set[str] = set()
+            successful_users = 0
+            catalog_checked_users = 0
+            malformed_accounts = 0
+
+            for account in accounts:
+                if account.get("enabled") is False:
+                    continue
+                raw_id = account.get("id")
+                raw_username = account.get("username")
+                user_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                username = raw_username.strip() if isinstance(raw_username, str) else ""
+                normalized = self._normalize_username(username)
+                if not user_id or not normalized:
+                    malformed_accounts += 1
+                    continue
+                if user_id in seen_account_ids:
+                    continue
+                seen_account_ids.add(user_id)
+
+                try:
+                    (
+                        typed_ids,
+                        profile_count,
+                    ) = await client.get_account_favorite_and_watchlist_tmdb_ids(
+                        user_id
+                    )
+                except niquests.exceptions.HTTPError as exc:
+                    status = (
+                        exc.response.status_code if exc.response is not None else None
+                    )
+                    if status in {401, 403, 501, 503}:
+                        LOG.warning(
+                            "Silo admin profile catalog unavailable "
+                            f"(HTTP {status}, config_id={config.id}); keeping stale favorites rows"
+                        )
+                        return False
+                    failed_usernames.add(normalized)
+                    LOG.warning(
+                        "Silo favorites/watchlist refresh failed for "
+                        f"user={username!r} (config_id={config.id}): {exc}"
+                    )
+                    continue
+                except Exception as exc:
+                    failed_usernames.add(normalized)
+                    LOG.warning(
+                        "Silo favorites/watchlist refresh failed for "
+                        f"user={username!r} (config_id={config.id}): {exc}"
+                    )
+                    continue
+
+                entry = aggregated.get(normalized)
+                if entry is None:
+                    entry = (
+                        username,
+                        {MediaType.MOVIE: set(), MediaType.SERIES: set()},
+                    )
+                    aggregated[normalized] = entry
+                entry[1][MediaType.MOVIE].update(typed_ids.get(MediaType.MOVIE, set()))
+                entry[1][MediaType.SERIES].update(
+                    typed_ids.get(MediaType.SERIES, set())
+                )
+                successful_users += 1
+                if profile_count > 0:
+                    catalog_checked_users += 1
+        finally:
+            await client.close()
+
+        if (
+            accounts
+            and successful_users == 0
+            and (failed_usernames or malformed_accounts)
+        ):
+            LOG.warning(
+                "Silo favorites/watchlist refresh succeeded for zero accounts "
+                f"(config_id={config.id}); keeping stale favorites rows"
+            )
+            return False
+
+        if catalog_checked_users == 0 and failed_usernames:
+            LOG.warning(
+                "Silo favorites/watchlist catalog check failed for all accounts with profiles "
+                f"(config_id={config.id}); keeping stale favorites rows"
+            )
+            return False
+
+        rows: list[MediaFavorite] = []
+        seen_row_keys: set[tuple[MediaType, int, str]] = set()
+        for normalized, (display_username, typed_ids) in aggregated.items():
+            for media_type in (MediaType.MOVIE, MediaType.SERIES):
+                for tmdb_id in typed_ids[media_type]:
+                    row_key = (media_type, tmdb_id, normalized)
+                    if row_key in seen_row_keys:
+                        continue
+                    seen_row_keys.add(row_key)
+                    rows.append(
+                        MediaFavorite(
+                            media_type=media_type,
+                            tmdb_id=tmdb_id,
+                            username=display_username,
+                            username_normalized=normalized,
+                            source_service=Service.SILO,
+                            source_service_config_id=config.id,
+                        )
+                    )
+
+        if failed_usernames:
+            stale_rows = (
+                await session.execute(
+                    select(
+                        MediaFavorite.media_type,
+                        MediaFavorite.tmdb_id,
+                        MediaFavorite.username,
+                        MediaFavorite.username_normalized,
+                    ).where(
+                        MediaFavorite.source_service == Service.SILO,
+                        MediaFavorite.source_service_config_id == config.id,
+                        MediaFavorite.username_normalized.in_(failed_usernames),
+                    )
+                )
+            ).all()
+            for media_type, tmdb_id, username, username_normalized in stale_rows:
+                row_key = (media_type, tmdb_id, username_normalized)
+                if row_key in seen_row_keys:
+                    continue
+                seen_row_keys.add(row_key)
+                rows.append(
+                    MediaFavorite(
+                        media_type=media_type,
+                        tmdb_id=tmdb_id,
+                        username=username,
+                        username_normalized=username_normalized,
+                        source_service=Service.SILO,
+                        source_service_config_id=config.id,
+                    )
+                )
+
+        await session.execute(
+            sql_delete(MediaFavorite).where(
+                MediaFavorite.source_service == Service.SILO,
+                MediaFavorite.source_service_config_id == config.id,
+            )
+        )
+        if rows:
+            session.add_all(rows)
+        await session.commit()
+        LOG.info(
+            f"Refreshed favorites snapshot for {config.service_type} "
+            f"(config_id={config.id}): {len(rows)} row(s), "
+            f"{successful_users} user(s) refreshed, {len(failed_usernames)} user(s) failed"
+        )
+        return True
+
     @staticmethod
     def _build_media_service_from_config(
         config: ServiceConfig,
-    ) -> JellyfinService | EmbyService | PlexService | None:
+    ) -> JellyfinService | EmbyService | PlexService | SiloClient | None:
         if not config.base_url or not config.api_key:
             return None
         api_key = config.api_key
@@ -956,6 +1191,8 @@ class MediaFavoritesSnapshotCache:
             return JellyfinService(api_key=api_key, base_url=config.base_url)
         if config.service_type is Service.EMBY:
             return EmbyService(api_key=api_key, base_url=config.base_url)
+        if config.service_type is Service.SILO:
+            return SiloClient(api_key=api_key, base_url=config.base_url)
         return None
 
     @staticmethod
