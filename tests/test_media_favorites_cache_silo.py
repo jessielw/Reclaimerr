@@ -241,6 +241,56 @@ def test_refresh_snapshot_imports_silo_favorites_skips_disabled_and_dedups_looku
     asyncio.run(run())
 
 
+def test_refresh_snapshot_prunes_disabled_silo_with_explicit_servers(
+    monkeypatch,
+) -> None:
+    async def run() -> None:
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_maker = async_sessionmaker(engine, expire_on_commit=False)
+            monkeypatch.setattr(favorites_cache_module, "async_db", session_maker)
+
+            async with session_maker() as session:
+                disabled = _new_silo_service("disabled", enabled=False)
+                omitted = _new_silo_service("active-omitted")
+                refreshed = _new_silo_service("active-refreshed")
+                session.add_all([disabled, omitted, refreshed])
+                await session.flush()
+                session.add_all(
+                    MediaFavorite(
+                        media_type=MediaType.MOVIE,
+                        tmdb_id=tmdb_id,
+                        username="alice",
+                        username_normalized="alice",
+                        source_service=Service.SILO,
+                        source_service_config_id=config.id,
+                    )
+                    for config, tmdb_id in [(disabled, 101), (omitted, 202)]
+                )
+                await session.commit()
+
+            monkeypatch.setattr(
+                SiloClient,
+                "get_admin_users_capabilities",
+                AsyncMock(return_value={"profile_catalog": True}),
+            )
+            monkeypatch.setattr(SiloClient, "get_accounts", AsyncMock(return_value=[]))
+
+            cache = favorites_cache_module.MediaFavoritesSnapshotCache()
+            assert await cache.refresh_snapshot(all_servers=[refreshed]) == (True, None)
+
+            async with session_maker() as session:
+                assert (await session.scalars(select(MediaFavorite.tmdb_id))).all() == [
+                    202
+                ]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
 def test_refresh_snapshot_dedups_colliding_usernames_and_stale_rows(
     monkeypatch,
 ) -> None:

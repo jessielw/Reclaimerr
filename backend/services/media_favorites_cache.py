@@ -200,19 +200,22 @@ class MediaFavoritesSnapshotCache:
                         if did_refresh:
                             refreshed_sources += 1
 
-                    if all_servers is None:
-                        active_silo_ids = {cfg.id for cfg in supported_silo}
-                        prune_stmt = sql_delete(MediaFavorite).where(
+                    # The supplied refresh list may cover only some active configs.
+                    active_silo_ids = select(ServiceConfig.id).where(
+                        ServiceConfig.service_type == Service.SILO,
+                        ServiceConfig.enabled.is_(True),
+                        ServiceConfig.base_url.isnot(None),
+                        ServiceConfig.api_key.isnot(None),
+                    )
+                    await session.execute(
+                        sql_delete(MediaFavorite).where(
                             MediaFavorite.source_service == Service.SILO,
+                            MediaFavorite.source_service_config_id.not_in(
+                                active_silo_ids
+                            ),
                         )
-                        if active_silo_ids:
-                            prune_stmt = prune_stmt.where(
-                                MediaFavorite.source_service_config_id.not_in(
-                                    active_silo_ids
-                                )
-                            )
-                        await session.execute(prune_stmt)
-                        await session.commit()
+                    )
+                    await session.commit()
 
                     if refreshed_sources == 0:
                         self._last_error = "Failed to refresh favorites snapshot from all supported servers"
