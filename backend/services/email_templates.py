@@ -141,11 +141,14 @@ def _poster_url(path: Any) -> str:
     if not text:
         return ""
     lower = text.lower()
+    base = settings.email_poster_base_url.rstrip("/")
     if lower.startswith("https://image.tmdb.org/"):
+        return text
+    # Cleanup contexts already resolve poster paths before sharing them.
+    if base.lower().startswith(("https://", "http://")) and text.startswith(f"{base}/"):
         return text
     if lower.startswith("//") or "://" in lower or ":" in text.split("/", 1)[0]:
         return ""
-    base = settings.email_poster_base_url.rstrip("/")
     return f"{base}/{text.lstrip('/')}" if base else ""
 
 
@@ -456,6 +459,9 @@ SAMPLE_CONTEXT: dict[str, Any] = {
     "admin_notes": "Fine to remove.",
     "error": "The file is in use by another process.",
     "executed_at": datetime(2026, 11, 20, tzinfo=UTC),
+}
+
+_CLEANUP_SAMPLE_CONTEXT: dict[str, Any] = {
     "created_count": 7,
     "total_reclaimable_bytes": 49_600_000_000,
     "shown_count": 3,
@@ -489,6 +495,12 @@ SAMPLE_CONTEXT: dict[str, Any] = {
 }
 
 
+def _default_sample_context(event: str | None) -> dict[str, Any]:
+    if event == "new_cleanup_candidates":
+        return {**SAMPLE_CONTEXT, **_CLEANUP_SAMPLE_CONTEXT}
+    return dict(SAMPLE_CONTEXT)
+
+
 def _genre_labels(genres: Any) -> list[str]:
     names = []
     for genre in genres or []:
@@ -504,12 +516,13 @@ async def sample_context(
     """Preview data using titles from the library, so the preview looks real.
 
     The same ``seed`` always picks the same titles, so a preview does not change
-    while the template is being edited. Falls back to ``SAMPLE_CONTEXT`` when
-    the library has no matching titles with posters.
+    while the template is being edited. Uses example titles when the library
+    has no matching titles with posters.
     """
     # the request id picks the headline from the wording list, so shuffling the
     # preview also shows the other lines
-    context = {**SAMPLE_CONTEXT, "request_id": abs(seed) + 1}
+    context = _default_sample_context(event)
+    context["request_id"] = abs(seed) + 1
     movie_count = await db.scalar(
         select(func.count()).select_from(Movie).where(Movie.poster_url.is_not(None))
     )
@@ -602,7 +615,7 @@ async def sample_context(
             for idx, m in enumerate(sample_movies)
         ]
         if sample_movies
-        else [dict(SAMPLE_CONTEXT["items"][0])]
+        else [dict(_CLEANUP_SAMPLE_CONTEXT["items"][0])]
     )
     series_item: dict[str, Any] = (
         {
@@ -615,7 +628,7 @@ async def sample_context(
             "reason": "Not watched in 180 days",
         }
         if sample_series is not None
-        else dict(SAMPLE_CONTEXT["items"][1])
+        else dict(_CLEANUP_SAMPLE_CONTEXT["items"][1])
     )
     sample_items = [movie_items[0], series_item, *movie_items[1:]]
     extra_count = 2
@@ -645,7 +658,7 @@ def render_preview(
     if path is None:
         return None
     source = path.read_text(encoding="utf-8")
-    effective_context = context or SAMPLE_CONTEXT
+    effective_context = context or _default_sample_context(event)
     items = build_items(effective_context) if event == "new_cleanup_candidates" else []
     values = build_values(
         event=event,
@@ -745,7 +758,7 @@ def render_source(
     context: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Render unsaved template text with sample data, for the editor preview."""
-    effective_context = context or SAMPLE_CONTEXT
+    effective_context = context or _default_sample_context(event)
     items = build_items(effective_context) if event == "new_cleanup_candidates" else []
     values = build_values(
         event=event,

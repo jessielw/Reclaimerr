@@ -220,6 +220,25 @@ def test_posters_come_from_tmdb_not_from_a_private_address(monkeypatch):
         et.settings, "email_poster_base_url", "https://img.example.com/"
     )
     assert et._poster_url("/p.jpg") == "https://img.example.com/p.jpg"
+    assert (
+        et._poster_url("https://img.example.com/p.jpg")
+        == "https://img.example.com/p.jpg"
+    )
+    assert et._poster_url("https://img.example.com.invalid/p.jpg") == ""
+
+
+@pytest.mark.parametrize(
+    ("event", "count", "counts"),
+    [("request_approved", "", "/"), ("new_cleanup_candidates", "7", "3/2")],
+)
+def test_cleanup_summary_tokens_are_only_in_cleanup_previews(
+    tmp_path, event, count, counts
+):
+    source = "<title>{{created_count}}</title><p>{{shown_count}}/{{extra_count}}</p>"
+    (tmp_path / f"{event}.html").write_text(source, encoding="utf-8")
+    expected = (count or event, f"<title>{count}</title><p>{counts}</p>")
+    assert et.render_source(event, source) == expected
+    assert et.render_preview(event, directory=tmp_path) == expected
 
 
 def test_default_wording_is_the_example_wording(tmp_path):
@@ -478,9 +497,7 @@ def test_each_block_handles_empty_collection_and_unclosed_marker():
 
 def test_outer_if_can_wrap_each_without_double_interpolating_item_text():
     source = (
-        "{{#if shown_count}}"
-        "<ul>{{#each items}}<li>{{title}}</li>{{/each}}</ul>"
-        "{{/if}}"
+        "{{#if shown_count}}<ul>{{#each items}}<li>{{title}}</li>{{/each}}</ul>{{/if}}"
     )
     items = [{"title": "Literal {{recipient_name}} & <b>tag</b>"}]
 
@@ -497,7 +514,10 @@ def test_outer_if_can_wrap_each_without_double_interpolating_item_text():
         collections={"items": items},
     )
 
-    assert kept == "<ul><li>Literal {{recipient_name}} &amp; &lt;b&gt;tag&lt;/b&gt;</li></ul>"
+    assert (
+        kept
+        == "<ul><li>Literal {{recipient_name}} &amp; &lt;b&gt;tag&lt;/b&gt;</li></ul>"
+    )
     assert dropped == ""
 
 
@@ -584,9 +604,7 @@ def test_new_cleanup_candidates_template_groups_items_and_respects_max_items(
 
     setting = SimpleNamespace(
         channel=NotificationChannel.SYSTEM_EMAIL,
-        preferences={
-            "new_cleanup_candidates": {"detail": "template", "max_items": 2}
-        },
+        preferences={"new_cleanup_candidates": {"detail": "template", "max_items": 2}},
     )
     rendered = asyncio.run(
         notifications._compose_email_template(
@@ -629,9 +647,7 @@ def test_new_cleanup_candidates_template_groups_items_and_respects_max_items(
     # Apprise destinations still ignore email templates
     apprise_setting = SimpleNamespace(
         channel=NotificationChannel.APPRISE,
-        preferences={
-            "new_cleanup_candidates": {"detail": "template", "max_items": 2}
-        },
+        preferences={"new_cleanup_candidates": {"detail": "template", "max_items": 2}},
     )
     assert (
         asyncio.run(
@@ -695,8 +711,13 @@ async def test_sample_context_includes_movie_and_grouped_tv_episodes():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "poster_base",
+    ["https://image.tmdb.org/t/p/w342", "https://img.example.com/tmdb"],
+    ids=["tmdb", "custom-proxy"],
+)
 async def test_build_cleanup_context_end_to_end_sanitizes_posters(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, poster_base
 ):
     from contextlib import asynccontextmanager
 
@@ -769,6 +790,7 @@ async def test_build_cleanup_context_end_to_end_sanitizes_posters(
 
     monkeypatch.setattr(notifications, "async_db", fake_async_db)
     monkeypatch.setattr(et, "template_dir", lambda: tmp_path)
+    monkeypatch.setattr(et.settings, "email_poster_base_url", poster_base)
     context = await notifications.build_cleanup_notification_context(ids)
     await engine.dispose()
 
@@ -794,7 +816,7 @@ async def test_build_cleanup_context_end_to_end_sanitizes_posters(
     assert rendered is not None
     subject, html, _ = rendered
     assert subject == "3 new cleanup candidates (12.0 GB reclaimable)"
-    assert "https://image.tmdb.org/t/p/w342/tmdb_movie.jpg" in html
+    assert f"{poster_base}/tmdb_movie.jpg" in html
     assert "Private Poster Show" in html and "S01E01-E02" in html
     assert "192.168.1.5" not in html
 
@@ -932,9 +954,7 @@ async def test_new_cleanup_candidates_delivery_limit_escaping_and_fallback(
 
     # 2. Use for everyone overrides a non-template dropdown while keeping max_items
     async with factory() as db:
-        row = (
-            await db.execute(select(NotificationSetting))
-        ).scalars().one()
+        row = (await db.execute(select(NotificationSetting))).scalars().one()
         row.preferences = {
             "new_cleanup_candidates": {"detail": "top_n_summary", "max_items": 1}
         }
@@ -957,9 +977,7 @@ async def test_new_cleanup_candidates_delivery_limit_escaping_and_fallback(
 
     # 3. Without a saved template: falls back to the default Markdown digest
     async with factory() as db:
-        row = (
-            await db.execute(select(NotificationSetting))
-        ).scalars().one()
+        row = (await db.execute(select(NotificationSetting))).scalars().one()
         row.preferences = {
             "new_cleanup_candidates": {"detail": "template", "max_items": 2}
         }
