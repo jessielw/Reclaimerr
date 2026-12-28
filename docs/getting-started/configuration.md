@@ -16,7 +16,7 @@ Add Silo in **Settings → Media Servers**. Use the native server URL, typically
 
 Silo accounts with an enabled password can sign in using **Media** authentication. Administrators can import Silo accounts from the media-user import dialog. Silo household profiles remain distinct in recorded playback.
 
-Reclaimerr reads Silo's recorded playback, protects live sessions, and manages Leaving Soon collections through the native API. Automatic cleanup pauses when Silo is the main server because its server-wide playback log omits imported watch history, manual watched marks, and favorites. Reviewed deletion requires a compatible Arr or filesystem workflow. Silo's native API can rescan a path after removal.
+Reclaimerr reads Silo's recorded playback, protects live sessions, and manages Leaving Soon collections through the native API. When Silo advertises `profile_catalog`, Reclaimerr also syncs the favorites and watchlist entries available in the admin profile catalog. Automatic cleanup pauses when Silo is the main server because its server-wide playback log omits imported watch history and manual watched marks. Reviewed deletion requires a compatible Arr or filesystem workflow. Silo's native API can rescan a path after removal.
 
 See [Silo support in Reclaimerr](../usage/silo.md) for cleanup requirements and the features that depend on Silo's API.
 
