@@ -105,7 +105,7 @@ class SiloService(SiloCollectionClient):
     """Prepare inventory without treating finalized sessions as full watch state.
 
     Silo's administrator playback log does not expose every profile's current
-    watched flags, imported history, or favorites.
+    watched flags or imported history.
     """
 
     service_type = Service.SILO
