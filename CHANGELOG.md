@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- Custom HTML email template support for **New Cleanup Candidates**, including `{{#each items}}...{{/each}}` blocks, batch summary and per-item tokens (posters, sizes, scopes, matched reasons), a starter template, and live preview support.
+- **New Cleanup Candidates** emails now support custom HTML templates with a starter design and live preview. Use `{{#each items}}...{{/each}}` to show grouped titles with posters, reclaimable sizes, scopes, and matched reasons. The destination's **Max items** setting still limits how many titles appear. (#612)
 
 ## [0.6.32] - 2026-12-26
 
