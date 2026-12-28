@@ -13,6 +13,7 @@ from tenacity import (
     wait_exponential,
 )
 
+from backend.core.logger import LOG
 from backend.core.utils.request import (
     format_http_failure,
     service_session,
@@ -533,6 +534,64 @@ class SeerrClient:
             if len(page_users) < take:
                 break
         return users
+
+    async def get_user_watchlist(
+        self,
+        user_id: int,
+        *,
+        max_pages: int = 100,
+    ) -> dict[MediaType, set[int]]:
+        """Fetch a Seerr user's synced Plex watchlist TMDB IDs grouped by media type."""
+        grouped: dict[MediaType, set[int]] = {
+            MediaType.MOVIE: set(),
+            MediaType.SERIES: set(),
+        }
+        page = 1
+        while page <= max_pages:
+            _, data = await self._make_request(
+                "GET",
+                f"user/{user_id}/watchlist",
+                params={"page": page},
+                timeout=SEERR_TIMEOUT,
+            )
+            if not isinstance(data, dict):
+                raise ValueError(
+                    f"Unexpected Seerr watchlist payload type for user {user_id}: {type(data).__name__}"
+                )
+            results = data.get("results")
+            if not isinstance(results, list):
+                raise ValueError(
+                    f"Missing results list in Seerr watchlist response for user {user_id}"
+                )
+            if not results:
+                break
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                tmdb_id = _as_int_or_none(item.get("tmdbId"))
+                if tmdb_id is None or tmdb_id <= 0:
+                    continue
+                media_type_raw = str(item.get("mediaType") or "").strip().lower()
+                if media_type_raw == "movie":
+                    grouped[MediaType.MOVIE].add(tmdb_id)
+                elif media_type_raw == "tv":
+                    grouped[MediaType.SERIES].add(tmdb_id)
+            total_pages = _as_int_or_none(data.get("totalPages"))
+            if total_pages is None:
+                page_info = data.get("pageInfo")
+                if isinstance(page_info, dict):
+                    total_pages = _as_int_or_none(page_info.get("pages"))
+            if total_pages is None:
+                total_pages = 1
+            if total_pages > max_pages and page == max_pages:
+                LOG.warning(
+                    f"Seerr watchlist for user {user_id} truncated at max_pages={max_pages} "
+                    f"(total_pages={total_pages})"
+                )
+            if page >= total_pages:
+                break
+            page += 1
+        return grouped
 
     async def get_movie_requests(self, tmdb_id: int) -> list[SeerrRequest]:
         """Get movie requests by TMDB ID.

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from asyncio import Lock
+from asyncio import Lock, Semaphore, gather
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from platform import release, system
@@ -20,6 +20,7 @@ from backend.enums import MediaType, Service
 from backend.services.emby import EmbyService
 from backend.services.jellyfin import JellyfinService
 from backend.services.plex import PlexService
+from backend.services.seerr import SeerrClient
 from backend.user_types import MEDIA_SERVERS
 
 _PLEX_WATCHLIST_ENDPOINT = (
@@ -80,6 +81,20 @@ class MediaFavoritesSnapshotCache:
         )
         return result.scalars().all()
 
+    async def _get_configured_seerr_servers(
+        self,
+        session: AsyncSession,
+    ) -> Sequence[ServiceConfig]:
+        result = await session.execute(
+            select(ServiceConfig).where(
+                ServiceConfig.service_type == Service.SEERR,
+                ServiceConfig.enabled.is_(True),
+                ServiceConfig.base_url.isnot(None),
+                ServiceConfig.api_key.isnot(None),
+            )
+        )
+        return result.scalars().all()
+
     async def _snapshot_state(
         self,
         session: AsyncSession,
@@ -115,8 +130,28 @@ class MediaFavoritesSnapshotCache:
                     supported_plex = [
                         cfg for cfg in servers if cfg.service_type is Service.PLEX
                     ]
+                    # Callers such as sync_media() pass MEDIA_SERVERS only, so
+                    # always load enabled Seerr configs from DB unless the caller
+                    # already included Seerr configs in all_servers.
+                    explicit_seerr = [
+                        cfg
+                        for cfg in servers
+                        if cfg.service_type is Service.SEERR
+                        and cfg.enabled
+                        and cfg.base_url
+                        and cfg.api_key
+                    ]
+                    supported_seerr = (
+                        explicit_seerr
+                        if explicit_seerr
+                        else list(await self._get_configured_seerr_servers(session))
+                    )
 
-                    if not supported_emby_or_jellyfin and not supported_plex:
+                    if (
+                        not supported_emby_or_jellyfin
+                        and not supported_plex
+                        and not supported_seerr
+                    ):
                         await session.execute(sql_delete(MediaFavorite))
                         await session.commit()
                         self._last_successful_refresh = datetime.now(UTC)
@@ -181,6 +216,35 @@ class MediaFavoritesSnapshotCache:
                         )
                         if did_refresh:
                             refreshed_sources += 1
+
+                    for config in supported_seerr:
+                        did_refresh = (
+                            await self._refresh_seerr_watchlist_snapshot_for_config(
+                                session,
+                                config=config,
+                            )
+                        )
+                        if did_refresh:
+                            refreshed_sources += 1
+
+                    # Prune stale Service.SEERR rows belonging to disabled configs.
+                    active_seerr_ids = [cfg.id for cfg in supported_seerr]
+                    if active_seerr_ids:
+                        await session.execute(
+                            sql_delete(MediaFavorite).where(
+                                MediaFavorite.source_service == Service.SEERR,
+                                MediaFavorite.source_service_config_id.notin_(
+                                    active_seerr_ids
+                                ),
+                            )
+                        )
+                    else:
+                        await session.execute(
+                            sql_delete(MediaFavorite).where(
+                                MediaFavorite.source_service == Service.SEERR
+                            )
+                        )
+                    await session.commit()
 
                     if refreshed_sources == 0:
                         self._last_error = "Failed to refresh favorites snapshot from all supported servers"
@@ -328,21 +392,29 @@ class MediaFavoritesSnapshotCache:
                         MediaFavorite.username_normalized,
                         MediaFavorite.username,
                         MediaFavorite.source_service,
+                        MediaFavorite.media_type,
+                        MediaFavorite.tmdb_id,
                     )
                 )
             ).all()
 
-        for normalized, username, source_service in rows:
+        for normalized, username, source_service, media_type, tmdb_id in rows:
             key = str(normalized or "").strip().lower()
             if not key:
                 continue
             entry = snapshot_entries.get(key)
             if entry is None:
-                entry = {"username": str(username or key), "count": 0, "sources": set()}
+                entry = {
+                    "username": str(username or key),
+                    "items": set(),
+                    "sources": set(),
+                }
                 snapshot_entries[key] = entry
-            entry["count"] += 1
+            entry["items"].add((media_type, tmdb_id))
             if source_service is not None:
                 entry["sources"].add(str(source_service.value))
+        for entry in snapshot_entries.values():
+            entry["count"] = len(entry.pop("items"))
 
         merged_keys = set(live_users.keys()) | set(snapshot_entries.keys())
         output: list[dict[str, Any]] = []
@@ -514,6 +586,169 @@ class MediaFavoritesSnapshotCache:
         await session.commit()
         LOG.info(
             "Refreshed favorites snapshot for Service.PLEX "
+            f"(config_id={config.id}): {len(rows)} row(s), "
+            f"{successful_users} user(s) refreshed, {len(failed_usernames)} user(s) failed"
+        )
+        return True
+
+    async def _refresh_seerr_watchlist_snapshot_for_config(
+        self,
+        session: AsyncSession,
+        *,
+        config: ServiceConfig,
+    ) -> bool:
+        """Refresh favorites snapshot rows for a Seerr config from Plex-linked users' watchlists."""
+        client = self._build_seerr_client_from_config(config)
+        if client is None:
+            return False
+
+        try:
+            try:
+                users = await client.get_all_users()
+            except Exception as exc:
+                LOG.warning(
+                    "Seerr watchlist refresh failed to list users "
+                    f"(config_id={config.id}): {exc}"
+                )
+                return False
+
+            # Only Plex-linked Seerr users have Plex watchlists; skip local/Jellyfin-only users.
+            plex_users = [
+                u for u in users if u.plex_id is not None or bool(u.plex_username)
+            ]
+
+            sem = Semaphore(5)
+            permission_denied = False
+
+            async def _fetch_one(
+                user: Any,
+            ) -> tuple[str, str, dict[MediaType, set[int]] | None, Exception | None]:
+                nonlocal permission_denied
+                username = (
+                    user.plex_username
+                    or user.username
+                    or user.display_name
+                    or user.email
+                    or ""
+                ).strip()
+                normalized = self._normalize_username(username)
+                if not normalized:
+                    return "", "", None, None
+                if permission_denied:
+                    return (
+                        username,
+                        normalized,
+                        None,
+                        PermissionError("aborted after 403"),
+                    )
+                async with sem:
+                    if permission_denied:
+                        return (
+                            username,
+                            normalized,
+                            None,
+                            PermissionError("aborted after 403"),
+                        )
+                    try:
+                        watchlist = await client.get_user_watchlist(user.id)
+                        return username, normalized, watchlist, None
+                    except PermissionError as exc:
+                        permission_denied = True
+                        LOG.warning(
+                            "Seerr watchlist refresh denied (403) for user "
+                            f"'{username}' (id={user.id}, config_id={config.id}); "
+                            "aborting remaining users"
+                        )
+                        return username, normalized, None, exc
+                    except Exception as exc:
+                        LOG.warning(
+                            "Seerr watchlist refresh failed for user "
+                            f"'{username}' (id={user.id}, config_id={config.id}): {exc}"
+                        )
+                        return username, normalized, None, exc
+
+            results = await gather(*(_fetch_one(u) for u in plex_users))
+        finally:
+            await client.session.close()
+
+        rows: list[MediaFavorite] = []
+        seen_keys: set[tuple[MediaType, int, str]] = set()
+        failed_usernames: set[str] = set()
+        successful_users = 0
+
+        for username, normalized, watchlist, err in results:
+            if not normalized:
+                continue
+            if err is not None or watchlist is None:
+                failed_usernames.add(normalized)
+                continue
+            successful_users += 1
+            for media_type in (MediaType.MOVIE, MediaType.SERIES):
+                for tmdb_id in watchlist.get(media_type, set()):
+                    dedup_key = (media_type, tmdb_id, normalized)
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    rows.append(
+                        MediaFavorite(
+                            media_type=media_type,
+                            tmdb_id=tmdb_id,
+                            username=username,
+                            username_normalized=normalized,
+                            source_service=Service.SEERR,
+                            source_service_config_id=config.id,
+                        )
+                    )
+
+        if successful_users == 0 and failed_usernames:
+            LOG.warning(
+                "Seerr watchlist refresh failed for all Plex-linked users "
+                f"(config_id={config.id}); keeping stale favorites rows"
+            )
+            return False
+
+        if failed_usernames:
+            stale_rows = (
+                await session.execute(
+                    select(
+                        MediaFavorite.media_type,
+                        MediaFavorite.tmdb_id,
+                        MediaFavorite.username,
+                        MediaFavorite.username_normalized,
+                    ).where(
+                        MediaFavorite.source_service == Service.SEERR,
+                        MediaFavorite.source_service_config_id == config.id,
+                        MediaFavorite.username_normalized.in_(failed_usernames),
+                    )
+                )
+            ).all()
+            for media_type, tmdb_id, username, username_normalized in stale_rows:
+                dedup_key = (media_type, tmdb_id, username_normalized)
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                rows.append(
+                    MediaFavorite(
+                        media_type=media_type,
+                        tmdb_id=tmdb_id,
+                        username=username,
+                        username_normalized=username_normalized,
+                        source_service=Service.SEERR,
+                        source_service_config_id=config.id,
+                    )
+                )
+
+        await session.execute(
+            sql_delete(MediaFavorite).where(
+                MediaFavorite.source_service == Service.SEERR,
+                MediaFavorite.source_service_config_id == config.id,
+            )
+        )
+        if rows:
+            session.add_all(rows)
+        await session.commit()
+        LOG.info(
+            "Refreshed favorites snapshot for Service.SEERR "
             f"(config_id={config.id}): {len(rows)} row(s), "
             f"{successful_users} user(s) refreshed, {len(failed_usernames)} user(s) failed"
         )
@@ -722,6 +957,24 @@ class MediaFavoritesSnapshotCache:
         if config.service_type is Service.EMBY:
             return EmbyService(api_key=api_key, base_url=config.base_url)
         return None
+
+    @staticmethod
+    def _build_seerr_client_from_config(config: ServiceConfig) -> SeerrClient | None:
+        if (
+            config.service_type is not Service.SEERR
+            or not config.base_url
+            or not config.api_key
+        ):
+            return None
+        api_key = config.api_key
+        try:
+            api_key = fer_decrypt(config.api_key)
+        except InvalidToken:
+            LOG.debug(
+                f"Using plaintext API key fallback for {config.service_type} "
+                f"(config_id={config.id})"
+            )
+        return SeerrClient(api_key=api_key, base_url=config.base_url)
 
     @staticmethod
     def _build_favorite_rows(
