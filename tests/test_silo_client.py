@@ -1,11 +1,121 @@
 import asyncio
-from unittest.mock import AsyncMock
+import json
+from unittest.mock import AsyncMock, call
 
 import pytest
+from niquests import Response
 
 from backend.enums import MediaType
 from backend.services.silo import SiloClient
 from backend.services.silo_inventory import SiloService
+
+
+def _silo_response(
+    status: int, body: dict | None = None, *, etag: str | None = None
+) -> Response:
+    response = Response()
+    response.status_code = status
+    response._content = json.dumps(body).encode()
+    if etag is not None:
+        response.headers["ETag"] = etag
+    return response
+
+
+def test_silo_sync_creates_collections_for_recognized_library_types(monkeypatch):
+    async def run():
+        client = SiloService("test", "http://silo")
+        responses = {
+            "admin/collections": _silo_response(200, {"items": []}),
+            "user/libraries": _silo_response(
+                200,
+                {
+                    "items": [
+                        {"id": "1", "name": "Films", "type": "movie"},
+                        {"id": "2", "name": "TV", "type": "series"},
+                    ]
+                },
+            ),
+            "admin/collections/movies/items/order": _silo_response(
+                200, etag='"movies-order"'
+            ),
+            "admin/collections/shows/items/order": _silo_response(
+                200, etag='"shows-order"'
+            ),
+        }
+        get = AsyncMock(
+            side_effect=lambda url, **_: responses[
+                url.removeprefix(f"{client.api_url}/")
+            ]
+        )
+        post = AsyncMock(
+            side_effect=[
+                _silo_response(201, {"id": "movies"}),
+                _silo_response(201, {"id": "shows"}),
+            ]
+        )
+        put = AsyncMock(return_value=_silo_response(200))
+        monkeypatch.setattr(client.session, "get", get)
+        monkeypatch.setattr(client.session, "post", post)
+        monkeypatch.setattr(client.session, "put", put)
+        try:
+            await client.sync_leaving_soon_collections(
+                movie_title="Leaving Soon Movies",
+                series_title="Leaving Soon Series",
+                movie_item_ids={"movie-1"},
+                series_item_ids={"show-1"},
+            )
+        finally:
+            await client.close()
+
+        assert [
+            entry.kwargs["json"]["library_ids"] for entry in post.await_args_list
+        ] == [["1"], ["2"]]
+        assert put.await_args_list == [
+            call(
+                f"{client.api_url}/admin/collections/{collection}/items",
+                headers={"Authorization": "Bearer test", "If-Match": etag},
+                json={"items": [{"content_id": item}]},
+                timeout=30,
+            )
+            for collection, etag, item in (
+                ("movies", '"movies-order"', "movie-1"),
+                ("shows", '"shows-order"', "show-1"),
+            )
+        ]
+
+    asyncio.run(run())
+
+
+def test_silo_prune_removes_members_from_existing_collection_only(monkeypatch):
+    async def run():
+        client = SiloService("test", "http://silo")
+        collections = AsyncMock(
+            side_effect=[
+                ("movies-slug", "admin/collections/movies"),
+                ("shows-slug", None),
+            ]
+        )
+        patch = AsyncMock(return_value=_silo_response(200))
+        monkeypatch.setattr(client, "_managed_collection", collections)
+        monkeypatch.setattr(client.session, "patch", patch)
+        try:
+            await client.prune_leaving_soon_items(
+                movie_title="Leaving Soon Movies",
+                series_title="Leaving Soon Series",
+                movie_item_ids={"movie-1", "movie-2"},
+                series_item_ids={"show-1"},
+            )
+        finally:
+            await client.close()
+
+        patch.assert_awaited_once_with(
+            f"{client.api_url}/admin/collections/movies/items",
+            headers={"Authorization": "Bearer test"},
+            json={"remove": [{"content_id": "movie-1"}, {"content_id": "movie-2"}]},
+            timeout=30,
+        )
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("library_type", ["series", "tvshows", " TV ", "show"])

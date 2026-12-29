@@ -5,10 +5,25 @@ from datetime import datetime
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
+from pydantic import BaseModel
+
 from backend.core.utils.request import format_http_failure, service_session
+from backend.enums import MediaType
 from backend.models.live_playback import LiveSession, PlaybackSnapshot
 from backend.models.services.health import HealthResult
 from backend.services.episode_ordering import normalize_episode_order
+
+# Silo returns the stored type, which can use the aliases its scanner accepts.
+_LIBRARY_TYPES = {
+    "movies": {"movies", "movie"},
+    "series": {"series", "tv", "show", "tvshows"},
+}
+
+
+class _Library(BaseModel):
+    id: str
+    name: str
+    type: str
 
 
 class SiloClient:
@@ -116,8 +131,97 @@ class SiloClient:
             raise ValueError("Silo returned an invalid library list")
         return items
 
+    async def _libraries(self, kind: str) -> list[_Library]:
+        accepted_types = _LIBRARY_TYPES[kind]
+        libraries = [_Library.model_validate(row) for row in await self.get_libraries()]
+        return [
+            library
+            for library in libraries
+            if library.type.strip().lower() in accepted_types
+        ]
+
     async def get_accounts(self) -> list[dict[str, object]]:
         return await self._list("admin/users")
+
+    async def get_admin_users_capabilities(self) -> dict[str, object]:
+        return await self._get("admin/users/capabilities")
+
+    async def get_account_profiles(self, user_id: str) -> list[dict[str, object]]:
+        items = (
+            await self._get(f"admin/users/{quote(user_id, safe='')}/profiles")
+        ).get("items")
+        if not isinstance(items, list) or any(
+            not isinstance(row, dict) for row in items
+        ):
+            raise ValueError("Silo returned an invalid account profile list")
+        return items
+
+    async def get_account_profile_catalog(
+        self,
+        user_id: str,
+        profile_id: str,
+        *,
+        source: str,
+    ) -> list[dict[str, object]]:
+        return await self._list(
+            f"admin/users/{quote(user_id, safe='')}/profiles/{quote(profile_id, safe='')}/catalog",
+            source=source,
+            type="video",
+            skip_total="true",
+        )
+
+    @staticmethod
+    def _parse_tmdb_id(value: object) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value if value > 0 else None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if cleaned.isascii() and cleaned.isdigit():
+                parsed = int(cleaned)
+                return parsed if parsed > 0 else None
+        return None
+
+    async def get_account_favorite_and_watchlist_tmdb_ids(
+        self,
+        user_id: str,
+    ) -> tuple[dict[MediaType, set[int]], int]:
+        """Fetch favorites and watchlist TMDb IDs across all profiles of a Silo account.
+
+        Returns ``(ids_by_type, profile_count)`` so callers can distinguish an
+        account with zero profiles from one whose catalog endpoints were queried.
+        """
+        profiles = await self.get_account_profiles(user_id)
+        ids_by_type: dict[MediaType, set[int]] = {
+            MediaType.MOVIE: set(),
+            MediaType.SERIES: set(),
+        }
+        profile_count = 0
+        for profile in profiles:
+            raw_id = profile.get("id")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                continue
+            profile_id = raw_id.strip()
+            profile_count += 1
+            for source in ("favorites", "watchlist"):
+                items = await self.get_account_profile_catalog(
+                    user_id,
+                    profile_id,
+                    source=source,
+                )
+                for item in items:
+                    media_type_raw = str(item.get("type") or "").strip().lower()
+                    if media_type_raw == "movie":
+                        media_type = MediaType.MOVIE
+                    elif media_type_raw in {"series", "show"}:
+                        media_type = MediaType.SERIES
+                    else:
+                        continue
+                    tmdb_id = self._parse_tmdb_id(item.get("tmdb_id"))
+                    if tmdb_id is not None:
+                        ids_by_type[media_type].add(tmdb_id)
+        return ids_by_type, profile_count
 
     async def get_playback_history(
         self, *, since: datetime | None = None

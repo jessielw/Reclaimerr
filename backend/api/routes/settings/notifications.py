@@ -37,6 +37,7 @@ from backend.services.notification_destinations import (
     url_fingerprint,
 )
 from backend.services.notifications import (
+    _get_application_url,
     send_template_test_email,
     test_notification_url,
     test_system_email,
@@ -295,7 +296,8 @@ async def _render_body(
             data.html,
             voices_text=data.voices,
             recipient=user,
-            context=await email_templates.sample_context(db, data.seed),
+            application_url=await _get_application_url(db),
+            context=await email_templates.sample_context(db, data.seed, event=event),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid voices: {exc}") from exc
@@ -353,7 +355,8 @@ async def preview_email_template(
     rendered = email_templates.render_preview(
         event,
         recipient=current_user,
-        context=await email_templates.sample_context(db),
+        application_url=await _get_application_url(db),
+        context=await email_templates.sample_context(db, event=event),
     )
     if rendered is None:
         raise HTTPException(

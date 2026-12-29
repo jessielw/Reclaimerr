@@ -941,6 +941,7 @@ async def build_cleanup_notification_context(
                 v = versions.get(row.movie_version_id)
                 media_title = m.title if m else "Unknown"
                 media_year = m.year if m else None
+                poster_path = email_templates._poster_url(m.poster_url) if m else ""
                 version_file_name = v.file_name if v else None
             else:
                 s = series.get(row.series_id)
@@ -948,6 +949,7 @@ async def build_cleanup_notification_context(
                 episode = episodes.get(row.episode_id)
                 media_title = s.title if s else "Unknown"
                 media_year = s.year if s else None
+                poster_path = email_templates._poster_url(s.poster_url) if s else ""
                 version_file_name = None
 
             size = int(row.estimated_space_bytes or 0)
@@ -968,6 +970,7 @@ async def build_cleanup_notification_context(
                     else row.series_id,
                     "media_title": media_title,
                     "media_year": media_year,
+                    "poster_path": poster_path or None,
                     "season_number": season.season_number
                     if row.media_type.value == "series" and season
                     else None,
@@ -1227,6 +1230,50 @@ def _resolve_destination(
     return url, setting.name or f"notification {setting.id}"
 
 
+def _cleanup_template_context(
+    context: dict[str, Any] | None, *, max_items: int
+) -> dict[str, Any]:
+    """Group cleanup candidates into template-ready items honoring ``max_items``."""
+    base = dict(context or {})
+    candidates = base.get("candidates")
+    if not isinstance(candidates, list):
+        return base
+    limit = min(max(int(max_items), 1), 20)
+    groups = _group_cleanup_candidates(candidates)
+    shown = groups[:limit]
+    extra = max(0, len(groups) - len(shown))
+    items: list[dict[str, Any]] = []
+    for media_type, group_items in shown:
+        first = group_items[0]
+        total_bytes = sum(
+            int(item.get("estimated_space_bytes") or 0) for item in group_items
+        )
+        reasons = _candidate_reason_lines(group_items)
+        file_name = (
+            str(first.get("version_file_name") or "").strip()
+            if len(group_items) == 1
+            else ""
+        )
+        items.append(
+            {
+                "title": str(first.get("media_title") or "Unknown"),
+                "year": first.get("media_year"),
+                "media_type": media_type,
+                "scope": _candidate_group_scope(group_items),
+                "size_bytes": total_bytes,
+                "poster_path": first.get("poster_path"),
+                "reason": "; ".join(reasons),
+                "file_name": file_name,
+            }
+        )
+    base.update(
+        items=items,
+        shown_count=len(items),
+        extra_count=extra,
+    )
+    return base
+
+
 async def _compose_email_template(
     *,
     setting: NotificationSetting,
@@ -1234,6 +1281,7 @@ async def _compose_email_template(
     context: dict[str, Any] | None,
     application_url: str | None,
     recipient: Any,
+    fallback_title: str = "",
 ) -> tuple[str, str, apprise.NotifyFormat] | None:
     """Render the admin's custom HTML email for this event, when one exists.
 
@@ -1260,17 +1308,27 @@ async def _compose_email_template(
         if email_templates.template_uses(source, "total_reclaimed"):
             async with async_db() as session:
                 total_reclaimed = (await load_reclaim_totals(session)).reclaimed_bytes
+        effective_context = context
+        items: list[dict[str, str]] = []
+        if notification_type is NotificationType.NEW_CLEANUP_CANDIDATES:
+            max_items = int(preferences.get(event, {}).get("max_items") or 5)
+            effective_context = _cleanup_template_context(context, max_items=max_items)
+            items = email_templates.build_items(effective_context, max_items=max_items)
         values = email_templates.build_values(
             event=event,
-            context=context,
+            context=effective_context,
             recipient=recipient,
             application_url=application_url,
             total_reclaimed_bytes=total_reclaimed,
+            items=items,
         )
         subject, html = email_templates.render_template(
             source,
             values,
-            default_subject=_compose_title(notification_type, "", context or {}),
+            default_subject=_compose_title(
+                notification_type, fallback_title, context or {}
+            ),
+            collections={"items": items},
         )
     except Exception as exc:
         LOG.warning(
@@ -1343,6 +1401,7 @@ async def notify_user(
                 context=context,
                 application_url=application_url,
                 recipient=setting.user,
+                fallback_title=title,
             )
             composed_title, composed_message, composed_format = (
                 templated
@@ -1536,6 +1595,7 @@ async def notify_all_users(
                 context=context,
                 application_url=application_url,
                 recipient=user,
+                fallback_title=title,
             )
             composed_title, composed_message, composed_format = (
                 templated

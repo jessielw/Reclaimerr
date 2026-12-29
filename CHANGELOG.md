@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.33] - 2026-12-28
+
+### Added
+
+- Sync Plex user watchlists via configured Seerr instances (@rinseaid).
+- **New Cleanup Candidates** emails now support custom HTML templates with a starter design and live preview. Use `{{#each items}}...{{/each}}` to show grouped titles with posters, reclaimable sizes, scopes, and matched reasons. The destination's **Max items** setting still limits how many titles appear. (#612 @rinseai)
+
+### Changed
+
+- Updated backend deps: apscheduler, authlib, fastapi, niquests, python-dotenv, semver, uvicorn, platformdirs, and filelock.
+- Updated frontend deps (fixing some vulnerabilities).
+
+### Fixed
+
+- Silo Leaving Soon collections now recognize the same movie and TV library types as media sync. Cleanup removes affected titles from existing Silo collections and can proceed when a collection is absent. (#613)
+- Sync account favorites and watchlists into favorites cache (@rinseaid).
+
 ## [0.6.32] - 2026-12-26
 
 ### Added

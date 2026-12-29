@@ -610,7 +610,7 @@
       <SmtpSettings onChanged={refreshAfterSmtpChange} />
       <!-- templates only apply to email, so wait until email is set up -->
       {#if emailStatus.available}
-        <EmailTemplates />
+        <EmailTemplates onChanged={loadEmailStatus} />
       {/if}
       <RestrictedDestinations />
     {/if}
@@ -1018,6 +1018,10 @@
                               >
                                 <Select.Root
                                   type="single"
+                                  disabled={isTemplateForced(
+                                    notification,
+                                    NotificationType.NewCleanupCandidates,
+                                  )}
                                   value={notification.preferences[
                                     NotificationType.NewCleanupCandidates
                                   ]?.detail ?? "top_n_summary"}
@@ -1033,10 +1037,14 @@
                                   }}
                                 >
                                   <Select.Trigger class="h-8 min-w-40 text-xs ">
-                                    {#if notification.preferences[NotificationType.NewCleanupCandidates]?.detail === "count_only"}
+                                    {#if isTemplateForced(notification, NotificationType.NewCleanupCandidates)}
+                                      Template (set by admin)
+                                    {:else if notification.preferences[NotificationType.NewCleanupCandidates]?.detail === "count_only"}
                                       Count only
                                     {:else if notification.preferences[NotificationType.NewCleanupCandidates]?.detail === "top_n_with_reasons"}
                                       Top N with reasons
+                                    {:else if notification.preferences[NotificationType.NewCleanupCandidates]?.detail === "template"}
+                                      Template
                                     {:else}
                                       Top N summary
                                     {/if}
@@ -1051,6 +1059,20 @@
                                     <Select.Item value="top_n_with_reasons">
                                       Top N with reasons
                                     </Select.Item>
+                                    {#if isEmail(notification) && emailStatus.template_event_types.includes(NotificationType.NewCleanupCandidates)}
+                                      <Select.Item
+                                        value="template"
+                                        disabled={!emailStatus.template_events.includes(
+                                          NotificationType.NewCleanupCandidates,
+                                        )}
+                                      >
+                                        {emailStatus.template_events.includes(
+                                          NotificationType.NewCleanupCandidates,
+                                        )
+                                          ? "Template"
+                                          : "Template (none saved yet)"}
+                                      </Select.Item>
+                                    {/if}
                                   </Select.Content>
                                 </Select.Root>
                                 <Input

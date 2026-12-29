@@ -141,3 +141,86 @@ async def test_admin_can_send_a_template_to_everyone(client, tmp_path):
     assert (
         await client.put(f"{BASE}/other/everyone", json={"enabled": True})
     ).status_code == 404
+
+
+async def test_cleanup_candidates_template_example_and_preview(client):
+    detail = (await client.get(f"{BASE}/new_cleanup_candidates")).json()
+    assert detail["custom"] is False
+    assert "{{#each items}}" in detail["example_html"]
+
+    preview = await client.post(
+        f"{BASE}/new_cleanup_candidates/preview",
+        json={"html": detail["example_html"]},
+    )
+    assert preview.status_code == 200
+    body = preview.json()
+    assert "7 new cleanup candidates" in body["subject"]
+    assert "Example Movie" in body["html"]
+    assert "Example Series" in body["html"]
+    assert "S01E01-E03" in body["html"]
+    assert "and 2 more titles" in body["html"]
+    assert "{{" not in body["html"]
+
+
+async def test_cleanup_candidates_template_preference_survives_save_and_reload():
+    from backend.api.routes.settings.notifications import (
+        create_or_update_notification,
+        get_notification_settings,
+    )
+    from backend.database.models import SMTPSettings, User
+    from backend.enums import NotificationChannel, UserRole
+    from backend.models.settings import NotificationSettingItem
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async with factory() as db:
+        admin = User(
+            username="admin",
+            password_hash="h",
+            role=UserRole.ADMIN,
+            email="admin@example.com",
+            is_active=True,
+        )
+        db.add(admin)
+        db.add(
+            SMTPSettings(
+                enabled=True,
+                host="smtp.example.com",
+                port=587,
+                security="starttls",
+                from_address="reclaimerr@example.com",
+                from_name="Reclaimerr",
+            )
+        )
+        await db.commit()
+        await db.refresh(admin)
+
+        saved = await create_or_update_notification(
+            NotificationSettingItem(
+                channel=NotificationChannel.SYSTEM_EMAIL,
+                enabled=True,
+                name="Email",
+                new_cleanup_candidates=True,
+                preferences={
+                    "new_cleanup_candidates": {"detail": "template", "max_items": 8}
+                },
+            ),
+            admin,
+            db,
+        )
+        assert saved["data"].preferences["new_cleanup_candidates"] == {
+            "detail": "template",
+            "max_items": 8,
+        }
+
+        reloaded = await get_notification_settings(admin, db)
+        assert len(reloaded) == 1
+        assert reloaded[0].preferences["new_cleanup_candidates"] == {
+            "detail": "template",
+            "max_items": 8,
+        }
+
+    await engine.dispose()
