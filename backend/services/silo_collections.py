@@ -12,6 +12,7 @@ from .silo import SiloClient
 
 _COLLECTIONS = "admin/collections"
 _DESCRIPTION = "Managed by Reclaimerr."
+_MEMBERSHIP_PATCH_LIMIT = 1000
 
 
 class SiloCollectionClient(SiloClient):
@@ -92,16 +93,14 @@ class SiloCollectionClient(SiloClient):
             if path:
                 await self._remove_managed_collection(path)
             return
-        libraries = {
-            library_id
-            for row in await self.get_libraries()
-            if row.get("type") == kind and isinstance(library_id := row.get("id"), str)
-        }
-        if not libraries:
+        library_kind = "series" if kind == "tvshows" else kind
+        library_ids = sorted(
+            {library.id for library in await self._libraries(library_kind)}
+        )
+        if not library_ids:
             raise ValueError(
                 f"Silo key cannot see any {kind} libraries for Leaving Soon"
             )
-        library_ids = sorted(libraries)
         definition = {"library_ids": library_ids, "featured": featured}
         if path is None:
             response = await self.session.post(
@@ -182,6 +181,39 @@ class SiloCollectionClient(SiloClient):
         for kind, title in (("movies", movie_title), ("tvshows", series_title)):
             if title and (path := (await self._managed_collection(kind, title))[1]):
                 await self._remove_managed_collection(path)
+
+    async def prune_leaving_soon_items(
+        self,
+        *,
+        movie_title: str | None,
+        series_title: str | None,
+        movie_item_ids: set[str],
+        series_item_ids: set[str],
+        collection_sort: LeavingSoonCollectionSort = LeavingSoonCollectionSort.DEFAULT,
+        movie_poster: bytes | None = None,
+        series_poster: bytes | None = None,
+        collection_visibility: LeavingSoonVisibility = LeavingSoonVisibility(),
+    ) -> None:
+        """Remove content IDs in place, preserving artwork and remaining order."""
+        for kind, title, ids in (
+            ("movies", movie_title, movie_item_ids),
+            ("tvshows", series_title, series_item_ids),
+        ):
+            if not title or not ids:
+                continue
+            _, path = await self._managed_collection(kind, title)
+            if path is None:
+                continue
+            ordered_ids = sorted(ids)
+            for start in range(0, len(ordered_ids), _MEMBERSHIP_PATCH_LIMIT):
+                batch = ordered_ids[start : start + _MEMBERSHIP_PATCH_LIMIT]
+                response = await self.session.patch(
+                    f"{self.api_url}/{path}/items",
+                    headers=self._headers,
+                    json={"remove": [{"content_id": item_id} for item_id in batch]},
+                    timeout=self.timeout,
+                )
+                response.raise_for_status()
 
     async def apply_leaving_soon_collection_posters(
         self,

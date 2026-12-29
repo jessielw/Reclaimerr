@@ -31,18 +31,6 @@ from backend.models.media import (
 
 from .silo_collections import SiloCollectionClient
 
-# Silo returns the stored type, which can use the aliases its scanner accepts.
-_LIBRARY_TYPES = {
-    "movies": {"movies", "movie"},
-    "series": {"series", "tv", "show", "tvshows"},
-}
-
-
-class _Library(BaseModel):
-    id: str
-    name: str
-    type: str
-
 
 class _File(BaseModel):
     file_id: str
@@ -109,15 +97,6 @@ class SiloService(SiloCollectionClient):
     """
 
     service_type = Service.SILO
-
-    async def _libraries(self, kind: str) -> list[_Library]:
-        accepted_types = _LIBRARY_TYPES[kind]
-        libraries = [_Library.model_validate(row) for row in await self.get_libraries()]
-        return [
-            library
-            for library in libraries
-            if library.type.strip().lower() in accepted_types
-        ]
 
     async def get_movie_libraries(self) -> list[dict[str, str]]:
         return [

@@ -5,11 +5,25 @@ from datetime import datetime
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
+from pydantic import BaseModel
+
 from backend.core.utils.request import format_http_failure, service_session
 from backend.enums import MediaType
 from backend.models.live_playback import LiveSession, PlaybackSnapshot
 from backend.models.services.health import HealthResult
 from backend.services.episode_ordering import normalize_episode_order
+
+# Silo returns the stored type, which can use the aliases its scanner accepts.
+_LIBRARY_TYPES = {
+    "movies": {"movies", "movie"},
+    "series": {"series", "tv", "show", "tvshows"},
+}
+
+
+class _Library(BaseModel):
+    id: str
+    name: str
+    type: str
 
 
 class SiloClient:
@@ -116,6 +130,15 @@ class SiloClient:
         ):
             raise ValueError("Silo returned an invalid library list")
         return items
+
+    async def _libraries(self, kind: str) -> list[_Library]:
+        accepted_types = _LIBRARY_TYPES[kind]
+        libraries = [_Library.model_validate(row) for row in await self.get_libraries()]
+        return [
+            library
+            for library in libraries
+            if library.type.strip().lower() in accepted_types
+        ]
 
     async def get_accounts(self) -> list[dict[str, object]]:
         return await self._list("admin/users")

@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **New Cleanup Candidates** emails now support custom HTML templates with a starter design and live preview. Use `{{#each items}}...{{/each}}` to show grouped titles with posters, reclaimable sizes, scopes, and matched reasons. The destination's **Max items** setting still limits how many titles appear. (#612)
 
+### Fixed
+
+- Silo Leaving Soon collections now recognize the same movie and TV library types as media sync. Cleanup removes affected titles from existing Silo collections and can proceed when a collection is absent. (#613)
+
 ## [0.6.32] - 2026-12-26
 
 ### Added
