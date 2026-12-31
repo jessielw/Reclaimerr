@@ -73,9 +73,8 @@ PLAYBACK_TARGET_SCOPES = ("movie_version", "series", "season", "episode")
 PLAYBACK_PREVIEW_REFRESH_INTERVAL = timedelta(minutes=5)
 PLAYBACK_EVENT_INSERT_BATCH_SIZE = 50
 PLAYBACK_EVENT_FORMAT_VERSION = 3
-# 2: events resolve against the server they were observed on rather than every
-# server of that type, so retained history has to be re-resolved and rebuilt.
-PLAYBACK_AGGREGATE_FORMAT_VERSION = 2
+# Rebuild retained history so removed episodes can still credit their parents.
+PLAYBACK_AGGREGATE_FORMAT_VERSION = 3
 TRACEARR_PLAYBACK_FORMAT_VERSION = 3
 NATIVE_PLAYBACK_STATE_KEY = "native_playback_sync"
 NATIVE_PLAYBACK_FORMAT_VERSION = 2
@@ -1019,6 +1018,46 @@ def _has_stable_history_identity(
             or (event.season_number is not None and event.episode_number is not None)
         )
     )
+
+
+def _episode_parents_by_identity(
+    episodes: Mapping[str, list[tuple[int, int, int, int, int, int]]],
+) -> dict[tuple[int, int], set[tuple[int, int]]]:
+    parents: dict[tuple[int, int], set[tuple[int, int]]] = defaultdict(set)
+    for identities in episodes.values():
+        for _, season_id, series_id, tmdb_id, season_number, _ in identities:
+            parents[(tmdb_id, season_number)].add((series_id, season_id))
+    return parents
+
+
+def _retained_episode_parent_targets(
+    event: PlaybackHistoryEvent,
+    server_id: int | None,
+    parents: Mapping[tuple[int, int], set[tuple[int, int]]],
+    *,
+    item_still_present: bool,
+) -> tuple[list[PlaybackTargetKey], list[PlaybackTargetKey]]:
+    """Return confirmed and uncertain parent targets for an unmatched episode."""
+    if (
+        event.tmdb_id is None
+        or event.season_number is None
+        or not _has_stable_history_identity(event)
+    ):
+        return [], []
+    candidates = parents.get((event.tmdb_id, event.season_number), set())
+    targets: list[PlaybackTargetKey] = [
+        key
+        for series_id, season_id in candidates
+        for key in (("series", series_id), ("season", season_id))
+    ]
+    if (
+        len(candidates) == 1
+        and server_id is not None
+        and event.observed_service_config_id == server_id
+        and not item_still_present
+    ):
+        return targets, []
+    return [], targets
 
 
 def _normalize_tracearr_events(
@@ -3124,6 +3163,11 @@ async def rebuild_playback_history_aggregates() -> None:
             )
             for key, (movies, episodes) in identity_maps.items()
         }
+        episode_parents = {
+            key: _episode_parents_by_identity(episodes)
+            for key, (_, episodes) in identity_maps.items()
+            if key[1] is not None
+        }
 
         for event in events:
             if not _playback_event_is_active(event, active_tracearr_sources):
@@ -3293,6 +3337,19 @@ async def rebuild_playback_history_aggregates() -> None:
                                 extra_episode_id,
                                 _Aggregate(media_type=MediaType.SERIES),
                             ).add(event)
+                else:
+                    parent_keys, _ = _retained_episode_parent_targets(
+                        event,
+                        event.observed_service_config_id,
+                        episode_parents.get(
+                            (observed_service, event.observed_service_config_id), {}
+                        ),
+                        item_still_present=event.source_item_id in episode_map
+                        or event.source_item_id in movie_map,
+                    )
+                    if parent_keys:
+                        (_, event.series_id), (_, event.season_id) = parent_keys
+                        target_keys.extend(parent_keys)
 
             current_ids = (
                 event.movie_id,

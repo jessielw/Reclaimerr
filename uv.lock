@@ -72,7 +72,7 @@ wheels = [
 
 [[package]]
 name = "apprise"
-version = "2.4.0"
+version = "2.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -84,9 +84,9 @@ dependencies = [
     { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/df/91/73a4321c4c75f2bd433ddbde6b4976f223e601eab6897471447eee9d3aee/apprise-2.4.0.tar.gz", hash = "sha256:972116d8ca674512b2e5408ad2d39200d887db4dd5861c711f0ccca2ba24305b", size = 4010427, upload-time = "2026-12-06T04:40:16.585Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/d0/caa259bd0348642ac28a09a194b38c2f79fa196542f35da4695941f99e36/apprise-2.5.0.tar.gz", hash = "sha256:e7c402ddb000ad06ec35a1859bb2a25dfe63a3fc202237b059f070f8a7b15de1", size = 4460944, upload-time = "2026-12-31T01:04:31.166Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cf/38/71c1bb9d94f60ea50928383acd8b9d536697b432d290000d5aeb3a7fb661/apprise-2.4.0-py3-none-any.whl", hash = "sha256:99c154c730ec8bec469aeb7b35c110801f74c89947c566cfa285e67cf16655ac", size = 2929573, upload-time = "2026-12-06T04:40:14.146Z" },
+    { url = "https://files.pythonhosted.org/packages/0e/49/c6508d36d067df891a5d76ec7011ba1820468bd0383f25f197357b018e7d/apprise-2.5.0-py3-none-any.whl", hash = "sha256:e7fa09439621c582dc0be4d32992673c2e4c10d017b6cc8d302571517078da69", size = 3192811, upload-time = "2026-12-31T01:04:28.625Z" },
 ]
 
 [[package]]
@@ -470,7 +470,7 @@ wheels = [
 
 [[package]]
 name = "fastapi"
-version = "0.170.1"
+version = "0.170.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
@@ -481,9 +481,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/35/89/33e23bac180967ee06c8e160149ca753f8850057a3b1a3b49f5bd7962ffc/fastapi-0.170.1.tar.gz", hash = "sha256:b193cbcdd04fb9ceaab462039042ac651277c4bd9d03f9ad60b909f9c56607c9", size = 582134, upload-time = "2026-12-28T18:23:03.978Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/15/69/e6b2e1334dc6cf898c838d34fe7191fbefc0c06873385d8ef9f7ce3f314d/fastapi-0.170.9.tar.gz", hash = "sha256:c1297aecff12d940a4aa9f0ca5225718f728dc5dea6302b6e2a9b09d72ea7ad7", size = 585323, upload-time = "2026-12-31T15:00:26.914Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c0/ae/d3f3187ab0729655d8a0bff579a3f7fd390689c8e1107b5d685f8e030b15/fastapi-0.170.1-py3-none-any.whl", hash = "sha256:25253ed7e676f31d5d5b3992e106407feae8b679667a54630b7fee7c476b80d0", size = 170460, upload-time = "2026-12-28T18:23:02.631Z" },
+    { url = "https://files.pythonhosted.org/packages/04/da/82074fce093bdd2c73fcc701647c237950ed0cf447edb42feff6f4def3d5/fastapi-0.170.9-py3-none-any.whl", hash = "sha256:b2bf329442b4689cc48d9f9661fb233836406e737cba69be08b014ed57e137ec", size = 171227, upload-time = "2026-12-31T15:00:24.955Z" },
 ]
 
 [package.optional-dependencies]
@@ -633,51 +633,59 @@ wheels = [
 
 [[package]]
 name = "granian"
-version = "2.8.10"
+version = "3.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b2/5e/b8d6c268d6fada1ae69c124347f50f46c35be334cd80c7ac99a27782ca9e/granian-2.8.10.tar.gz", hash = "sha256:18107b45703806c3976afb0099ccd0fff079c3510be34b85e2e90d2e16953863", size = 131625, upload-time = "2026-12-03T19:44:57.366Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/18/fc/1f88736b1b91b8387fc4c861ed2e8261289455a3fb0ff5a2b730be0bed2a/granian-3.0.0.tar.gz", hash = "sha256:c046ebbac4bbff2b521307fac3b232c54768ca166952bd1020f4cbf03cf6f39e", size = 145684, upload-time = "2026-12-29T14:12:41.454Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0c/93/9aab730684fef22b1e42845e1a6008d372b0f456f728e7eec83eadc3dc0d/granian-2.8.10-cp311-cp311-macosx_10_12_x86_64.whl", hash = "sha256:c46fe145925c26071987db444f83f302770434f36f57ca17b326f73fb2cec924", size = 4752211, upload-time = "2026-12-03T19:43:07.853Z" },
-    { url = "https://files.pythonhosted.org/packages/29/e7/a0ca38e0bab4a37684ff5517e7c350132f50b98667532c970186c58990f9/granian-2.8.10-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:3b7ccc4111634f6fb3a085b05a19e8f2fd11278e9ccec02b318f4aa01494f1e1", size = 4477981, upload-time = "2026-12-03T19:43:09.402Z" },
-    { url = "https://files.pythonhosted.org/packages/9e/49/bf5d768078ceda45d57d7b78efb05daddce7c9773e6d1fd71950c9c9af1a/granian-2.8.10-cp311-cp311-manylinux2014_armv7l.manylinux_2_17_armv7l.whl", hash = "sha256:713a900adfd8561b1e702652c893ebc54a080a5d69254471384bbe3251c2942a", size = 5193761, upload-time = "2026-12-03T19:43:10.623Z" },
-    { url = "https://files.pythonhosted.org/packages/dc/05/8e7a7f2d9608f6c2d32daef482dbd7e405dfee1dec3987024f580c421420/granian-2.8.10-cp311-cp311-manylinux2014_i686.manylinux_2_17_i686.whl", hash = "sha256:4a79bc5faa9d79afce3b5c4fd1a97aeacc507b0dc88e5daf22f84a521189796d", size = 4737585, upload-time = "2026-12-03T19:43:12.195Z" },
-    { url = "https://files.pythonhosted.org/packages/46/64/2f089298c2601f77d45c9395defdfa0c8f7e7324ffae5537f7bde8774bde/granian-2.8.10-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:0405dc426e2fc2bf1fd48dbaaf5cf02640341cbc6d1871e0a4d621935f9342d8", size = 5250028, upload-time = "2026-12-03T19:43:13.689Z" },
-    { url = "https://files.pythonhosted.org/packages/f0/e4/ca89bdd0c7d0b52a0dacbf38aa4fa762ca81905d507695e57267c75c04ab/granian-2.8.10-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:a9e84d9313f92db97a6be480833fcec9bd3992de131ab7779b11c262de5a3370", size = 5293378, upload-time = "2026-12-03T19:43:15.498Z" },
-    { url = "https://files.pythonhosted.org/packages/7f/e7/c77788a6b000215fc7bdfb8d41800c6c721c569e9442b5ff8c93c8d87f74/granian-2.8.10-cp311-cp311-musllinux_1_1_aarch64.whl", hash = "sha256:1aee0d7f95d8e0c8eab2ad7f5550c0596c2cd7e561a892bedb75dd3dabb1a96c", size = 5327066, upload-time = "2026-12-03T19:43:16.855Z" },
-    { url = "https://files.pythonhosted.org/packages/2b/f0/000d95fa27cd223039898602c1dbe9afc72bbb8bc9dda23aa4dc7770317f/granian-2.8.10-cp311-cp311-musllinux_1_1_armv7l.whl", hash = "sha256:79a7ff7b7c1dfeaf34c5a6c9e5413f7e463dab4951e276090b874fdb0c5b2c5b", size = 5303234, upload-time = "2026-12-03T19:43:18.306Z" },
-    { url = "https://files.pythonhosted.org/packages/ae/d2/5f505683b7b04e1e24a079e08600a1e9cdf6a9c9e7ee23092505f6fd5ea4/granian-2.8.10-cp311-cp311-musllinux_1_1_x86_64.whl", hash = "sha256:f9c716fdb0e64e7ef2f16830edee31b7b3ce0606941956e70f6c0ae15756b1b6", size = 5341852, upload-time = "2026-12-03T19:43:19.977Z" },
-    { url = "https://files.pythonhosted.org/packages/d1/25/a7274d104718083d02212b8ebed29b0f4db0c568ba749a9cfdf755f36bee/granian-2.8.10-cp311-cp311-win_amd64.whl", hash = "sha256:97377b4091e8c5f43b3d8fc42da8b0c57574a00b2dcc5785ad5c0eb63af7d3df", size = 3355106, upload-time = "2026-12-03T19:43:21.328Z" },
-    { url = "https://files.pythonhosted.org/packages/4c/92/73ed79439a7893e42c46b5a0f0aa226f917ab74028321d51603dfca0b4e4/granian-2.8.10-cp312-cp312-macosx_10_12_x86_64.whl", hash = "sha256:38b87c0579173b6b20671b12fa216a6ee2bec423435e1be4f7c30973f845aa75", size = 4731266, upload-time = "2026-12-03T19:43:22.578Z" },
-    { url = "https://files.pythonhosted.org/packages/05/93/caff7dec8024dda0e83c1434e6c8a12c20a7bcb8e15b8278e0779c310fdb/granian-2.8.10-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:8d939fc0d6ba423187741d0d7ebc9d1e2b71e382cdc3c0f27ff27ad4a051149c", size = 4424655, upload-time = "2026-12-03T19:43:23.828Z" },
-    { url = "https://files.pythonhosted.org/packages/89/2a/52cc777d8fc5ee9808924fcbc116b0b079169d147eba89c5ee45f26a142a/granian-2.8.10-cp312-cp312-manylinux2014_armv7l.manylinux_2_17_armv7l.whl", hash = "sha256:1996fdf0b45053b2a286efa3a927fe44a6b40f0feaeb3a044d0e4923dd46068e", size = 5142801, upload-time = "2026-12-03T19:43:25.274Z" },
-    { url = "https://files.pythonhosted.org/packages/bb/76/3f7d1aaa9205152edad8bf0e5a3940cb6c7b6c36bceccc80898377752bc2/granian-2.8.10-cp312-cp312-manylinux2014_i686.manylinux_2_17_i686.whl", hash = "sha256:62bfc94f987d5b7c176dffda82235c3e19ee3321d27f0a5b31ad328cba7462d3", size = 4759401, upload-time = "2026-12-03T19:43:26.532Z" },
-    { url = "https://files.pythonhosted.org/packages/70/09/af10dfdc72e290f5b33e607f5c4373b26b5e7759e6db519a7a6ffd5f5909/granian-2.8.10-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:2de2011db782708d26c929853fc622c9ab2f6b2e01f2c700116cea07126bc1ba", size = 5280086, upload-time = "2026-12-03T19:43:28.049Z" },
-    { url = "https://files.pythonhosted.org/packages/17/f2/7905f8364b7530dd8a9c831859e7ed85d383ab69dcf86efe445332a73474/granian-2.8.10-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:dde9a21f3eecdb4c5d6c53ad4168b97ca70209a5a91ba9f43a736293250573f8", size = 5311360, upload-time = "2026-12-03T19:43:29.521Z" },
-    { url = "https://files.pythonhosted.org/packages/eb/24/31f9d494f3b8dc807ce05e9ca4d6d3b2b4f1ff2cb128004bc3b9e686a4ec/granian-2.8.10-cp312-cp312-musllinux_1_1_aarch64.whl", hash = "sha256:1d39c65306b623710ffc7c3f48f96d9444890ce0f19fc0ac3f307ce76be87077", size = 5345346, upload-time = "2026-12-03T19:43:30.852Z" },
-    { url = "https://files.pythonhosted.org/packages/64/31/db9605727e3700b1d007958646504b49ebefd707124858a9eb45c09c5fb9/granian-2.8.10-cp312-cp312-musllinux_1_1_armv7l.whl", hash = "sha256:fb107fa7745140f8ddcddb6bfdaa78b5f7f7b60faa41892d75399b8fbce50717", size = 5255346, upload-time = "2026-12-03T19:43:32.506Z" },
-    { url = "https://files.pythonhosted.org/packages/d7/50/064e11b3dfe8c13b2a2fa317ea1e0320b7539a57a7e707f5a1a50bc90c93/granian-2.8.10-cp312-cp312-musllinux_1_1_x86_64.whl", hash = "sha256:a50897197b1b1b8169d4e3bc63f3fcf04699901d728026e907709f7f954cdcfe", size = 5376753, upload-time = "2026-12-03T19:43:33.778Z" },
-    { url = "https://files.pythonhosted.org/packages/c4/d0/7cc5a986aaaee96640f35446eb4a48a5beb51b057c2592cfd5feb3f08c71/granian-2.8.10-cp312-cp312-win_amd64.whl", hash = "sha256:d97c325fd178cb2034e94f89c492fc7988a345e3786e8a1fc357926be30a0ba2", size = 3336790, upload-time = "2026-12-03T19:43:35.751Z" },
-    { url = "https://files.pythonhosted.org/packages/e7/14/92ffda4b500ffac87e263c06ead1f7a1a47f228cac13adc1d14386614dfa/granian-2.8.10-cp313-cp313-macosx_10_12_x86_64.whl", hash = "sha256:84e52ac4550d7783c775e1f06cac86b58d7fce70ee7b0ad2cc3a23fbe0fb2212", size = 4756011, upload-time = "2026-12-03T19:43:37.29Z" },
-    { url = "https://files.pythonhosted.org/packages/ba/26/1716e486e0c49b3bae156fbbefd43b44fd87422a5c2c675a249430674e40/granian-2.8.10-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:f51feca0c5d7954119022ae66ddac5ab91069d25100d56c60225355d2b2961a6", size = 4468377, upload-time = "2026-12-03T19:43:38.986Z" },
-    { url = "https://files.pythonhosted.org/packages/cc/9e/94380f15cf3d57adc5394f745b01dc015e9723f932ce484a24a1b8186c24/granian-2.8.10-cp313-cp313-manylinux2014_armv7l.manylinux_2_17_armv7l.whl", hash = "sha256:0c91a7932d91c15b96b2cddaebfd4a0db0c7b8d4ff3588b17a635cb1892fa321", size = 5129079, upload-time = "2026-12-03T19:43:40.384Z" },
-    { url = "https://files.pythonhosted.org/packages/11/d3/3af26b420c3ff6c29e3d700b85ebd6e5f65cf960c069149a9afedb9a3a8d/granian-2.8.10-cp313-cp313-manylinux2014_i686.manylinux_2_17_i686.whl", hash = "sha256:841fb109e8ad92ba3a5eccabdba218317ad2b2b0583c12767cbbd877ddae1cc5", size = 4701697, upload-time = "2026-12-03T19:43:41.581Z" },
-    { url = "https://files.pythonhosted.org/packages/ef/55/1c7716b55997271b46bed8671d552f9f5205734fe33b15b707a9f5be84c0/granian-2.8.10-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:b9580f6c423b96d96bfb7803fca2f4d0eb88fdaacbeb4404f1fe5987061138d5", size = 5247810, upload-time = "2026-12-03T19:43:42.915Z" },
-    { url = "https://files.pythonhosted.org/packages/45/d1/2c1f30207942323d17660ed92ccd61ea4986f8b0ebdd163ccea7fcada545/granian-2.8.10-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:e8cb47337835f24240e73b079e7bcc231ea88ad4274e334d9903233b1072a4aa", size = 5271410, upload-time = "2026-12-03T19:43:44.461Z" },
-    { url = "https://files.pythonhosted.org/packages/eb/81/4e1b4d30083d7a0e438c7dc7df8cee4dadc165d08ae7e8bc58b66e5c7abd/granian-2.8.10-cp313-cp313-musllinux_1_1_aarch64.whl", hash = "sha256:8c26710a705582024992eae60d6508f487437b8ea5c50064d655077d7b8dbbf5", size = 5297574, upload-time = "2026-12-03T19:43:45.719Z" },
-    { url = "https://files.pythonhosted.org/packages/cc/c7/c3fc5e0bee42b7ad8d15c7a14acf0dc827d32876e25f09a535a180adf4a0/granian-2.8.10-cp313-cp313-musllinux_1_1_armv7l.whl", hash = "sha256:aca1d7a1abe7b70aff48086edaf863d93f3c21acf8a792e9bc478ec1ed8c895e", size = 5246524, upload-time = "2026-12-03T19:43:47.098Z" },
-    { url = "https://files.pythonhosted.org/packages/24/59/4313720022a34e21e69c886560d59cae9491379f998a0e2fe1cc965c2a5c/granian-2.8.10-cp313-cp313-musllinux_1_1_x86_64.whl", hash = "sha256:9fdcc57d5a153f6dc75a19e687b2f7ff1b6a204391819abd2d93de42d455c60f", size = 5343862, upload-time = "2026-12-03T19:43:48.456Z" },
-    { url = "https://files.pythonhosted.org/packages/32/82/bcb6679e566aae5f330fee1034645a6223680c8d19e2b837563d0ffe0d33/granian-2.8.10-cp313-cp313-win_amd64.whl", hash = "sha256:9836d40028315022c2dc19f32dfe5da0bc82bf54cb3b867ab79b9f1af9573fbd", size = 3355741, upload-time = "2026-12-03T19:43:49.866Z" },
-    { url = "https://files.pythonhosted.org/packages/43/b7/a6cd8e80e76c372e1568f1f453460b0c8164f93c993c2269f033b8f57403/granian-2.8.10-pp311-pypy311_pp73-macosx_10_12_x86_64.whl", hash = "sha256:3872228f1dfb59222ecca838d8c06ed3ed00882643353e74a13a34edf5098674", size = 4763340, upload-time = "2026-12-03T19:44:46.481Z" },
-    { url = "https://files.pythonhosted.org/packages/30/f5/697ce66468fd5122e59020a4d86d38bd298e3341d28f60417162d2f2f26e/granian-2.8.10-pp311-pypy311_pp73-macosx_11_0_arm64.whl", hash = "sha256:77d81093a00b589373d18bb873562d0bf55d6ad908c07cc5aa15e10baf9a5788", size = 4486120, upload-time = "2026-12-03T19:44:47.717Z" },
-    { url = "https://files.pythonhosted.org/packages/bc/ca/a5ec2e1b96e4ac3ffbd8551cab95e10560cad32c829d6b55182bfcf3cd15/granian-2.8.10-pp311-pypy311_pp73-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:a5a2958bd11413deda42f75648c397bdd99d54fc13c1d4fc71cb9163a5979084", size = 5274820, upload-time = "2026-12-03T19:44:48.994Z" },
-    { url = "https://files.pythonhosted.org/packages/34/cb/a08edc3c1c15656fd61b1a8d0d2b2f53df0825bc921f25d943df7bf0d160/granian-2.8.10-pp311-pypy311_pp73-manylinux_2_28_aarch64.whl", hash = "sha256:ebb7b6e00caf58f9838bb2061bb5b60d0178f4630afa28316c1a55c71c12a4b6", size = 5318881, upload-time = "2026-12-03T19:44:50.422Z" },
-    { url = "https://files.pythonhosted.org/packages/44/a9/fd3fbdf308cd93fe5bff76b42505a3b9875a433d9df4e58d12da5925b98d/granian-2.8.10-pp311-pypy311_pp73-musllinux_1_1_aarch64.whl", hash = "sha256:fc8cb3ab61166387e32d4802ae3d669e5fa97e6456a0405fcbdc05988ec6a525", size = 5351104, upload-time = "2026-12-03T19:44:51.911Z" },
-    { url = "https://files.pythonhosted.org/packages/6b/29/60329ff5a033567547975293b14c156b6a227043c5bee0ff52c92f6e2ee3/granian-2.8.10-pp311-pypy311_pp73-musllinux_1_1_armv7l.whl", hash = "sha256:28ced0f40d7d3c4b99872b541d0d719151215628a04d27fefedcee2510342c90", size = 5266871, upload-time = "2026-12-03T19:44:53.321Z" },
-    { url = "https://files.pythonhosted.org/packages/da/e8/38ccc42e4075141b521bbe1768890632add68978d2cc06439cfaccc8eaf3/granian-2.8.10-pp311-pypy311_pp73-musllinux_1_1_x86_64.whl", hash = "sha256:c84ecacfc3b991bc42eb9ac54e456a3816f4ee62c3605d83b0cfe98c0223d621", size = 5363712, upload-time = "2026-12-03T19:44:54.613Z" },
-    { url = "https://files.pythonhosted.org/packages/71/4b/b525cac49bf3f1fe1cc73b00695fe747c99af4a839fb4f9f13c11c276daa/granian-2.8.10-pp311-pypy311_pp73-win_amd64.whl", hash = "sha256:429f43c3e6d37a6515a7accd01ac44a1aa7340a0406e19e00cac88db0c5bc913", size = 3383696, upload-time = "2026-12-03T19:44:56.097Z" },
+    { url = "https://files.pythonhosted.org/packages/42/4d/1ebf9fb0be4c222ac749b0d3241dab660bb16fdeb82b7c7c312042c8eba0/granian-3.0.0-cp311-cp311-macosx_10_12_x86_64.whl", hash = "sha256:04d9974e3ed11d8376abcf0d15c9a0e32ba29e81992a79e2de5dd57f04425106", size = 4766624, upload-time = "2026-12-29T14:10:21.86Z" },
+    { url = "https://files.pythonhosted.org/packages/2e/d1/287b1c77bf61f0f41f480f48c4f6f41b4423a5503d02739256d1b60b4410/granian-3.0.0-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:597da540c83288334530455c25d0b7a3e35996e339cd81bf4b1cd86c9b282b7f", size = 4459377, upload-time = "2026-12-29T14:10:23.468Z" },
+    { url = "https://files.pythonhosted.org/packages/03/75/9bcdea4650b5092b7cb7d1f17e5b5a6f245363f309a00f4c943c249518f7/granian-3.0.0-cp311-cp311-manylinux2014_i686.manylinux_2_17_i686.whl", hash = "sha256:54419ced43b70341efbc81828df0de55cdccd22bc0c5482e26e737dced8e3779", size = 4788950, upload-time = "2026-12-29T14:10:25.088Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/f6/f6123532539a124e6868f3acba98a9ab2989b7a53318872f0389a89f0875/granian-3.0.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:cfd055651064dc5cb3f77f86bd0527fd3f733aeabbeb138e22ad4618cb7eeb28", size = 5395962, upload-time = "2026-12-29T14:10:26.761Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/72/e5c9cce323c6675fedc4b095145964ac99bf5c735b21d738c05f635d8ac6/granian-3.0.0-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:6e295f9893690f752add53ff4c55deae5d80b3db8566b989e3c81539b9269a14", size = 5444349, upload-time = "2026-12-29T14:10:28.477Z" },
+    { url = "https://files.pythonhosted.org/packages/28/e9/5680838723fe20d10a084e2b641320e30e20e189a5a1b5e2e1f2a46142c1/granian-3.0.0-cp311-cp311-manylinux_2_28_armv7l.whl", hash = "sha256:2720770f08a94c68d91ba0a1f73fdfb0ef15d45104b0f2a027d34061ac90283b", size = 5153482, upload-time = "2026-12-29T14:10:30.07Z" },
+    { url = "https://files.pythonhosted.org/packages/49/f2/394c3fd9adc158248ed2c4263ae9377512ef397fd93d37794e4e788351b3/granian-3.0.0-cp311-cp311-musllinux_1_1_aarch64.whl", hash = "sha256:c5b31cdf7d938a3196954d6640ca6a97d0c42cd51c9244f2485d1c5f010bac2d", size = 5563261, upload-time = "2026-12-29T14:10:31.677Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/09/eb431461ae3d8f8668e85381901a851f0806c3200efc0819a00a8303433f/granian-3.0.0-cp311-cp311-musllinux_1_1_armv7l.whl", hash = "sha256:b0cb6d7d5c82281e36828807036ddda499286fc2266250d761bb5138b94fb526", size = 5310545, upload-time = "2026-12-29T14:10:33.362Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/d6/d6663540e5ef446c58112d08dacff1741ba543b48a6a9eca99bbe7e9f53a/granian-3.0.0-cp311-cp311-musllinux_1_1_x86_64.whl", hash = "sha256:b15259b18fc23b1e652eb6b648a424fb7ca092c9cd5fc04b32ece804b614654f", size = 5602271, upload-time = "2026-12-29T14:10:34.826Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/fc/e7980d9f48da5a6152138cd4b7286ec272ad061b6ab150ceaac4c4c0f597/granian-3.0.0-cp311-cp311-win_amd64.whl", hash = "sha256:5a768c102ece2ca4b970284a5c2c717fb3375e402cdd7006f662c9bf609961b8", size = 3598723, upload-time = "2026-12-29T14:10:36.255Z" },
+    { url = "https://files.pythonhosted.org/packages/da/5c/b302adcda80494957e9b03fffd1b3755c46d1c0776fddd0a2ffa613fb1a1/granian-3.0.0-cp312-cp312-macosx_10_12_x86_64.whl", hash = "sha256:1a9ee2d107f75091826545069ef0c74235a754995b0da09b1b7a428a4b386594", size = 4752656, upload-time = "2026-12-29T14:10:37.82Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/35/8941c93b90d81cf2bf2968c7791e80775d05a42a11da2000839e8d181246/granian-3.0.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:98df0fbb7eae206c0c77aae22be384d7b49ae3f00836c943274c919ce993ed0f", size = 4474308, upload-time = "2026-12-29T14:10:39.286Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/6a/4718ad5e8eb27b1605c9d56bb5e4b19d2e330718461ccd87534828779282/granian-3.0.0-cp312-cp312-manylinux2014_i686.manylinux_2_17_i686.whl", hash = "sha256:70fbf8e542112e4a31182e3892d22d3a31f5653c9be4a0dcdf3412ae64679693", size = 4799402, upload-time = "2026-12-29T14:10:40.967Z" },
+    { url = "https://files.pythonhosted.org/packages/f9/99/ef978212a5c2799027fc4add086b9251820ed20fbcb64b1431e4ecac088b/granian-3.0.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:bdf4f356c2e1d8a1aed91f8d53dafb4e902c9be534bc523e3b49c581e6b1df83", size = 5407930, upload-time = "2026-12-29T14:10:42.628Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/d9/976bc0ed3322f5b8fa33f7942ba68434d08de8e96425ed525f5005d60c41/granian-3.0.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:717dd2ae1d3fa38eb339a9248c3ab2904ed345073206f47d34c6f88e346fbb72", size = 5433981, upload-time = "2026-12-29T14:10:44.164Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/0b/a4c587291560ab687b7e811edd71e6ff174425c36bd31dc9e81252863c54/granian-3.0.0-cp312-cp312-manylinux_2_28_armv7l.whl", hash = "sha256:702f688e8f919a771cebe20b0163b659c6d86cc80f2913ed6e99c287c84d577d", size = 5143414, upload-time = "2026-12-29T14:10:45.752Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/f4/d4778fcc45b0b145016c10b25d041b28e0b797ea70520532d166fb219804/granian-3.0.0-cp312-cp312-musllinux_1_1_aarch64.whl", hash = "sha256:de7a1dfdb9b1d89531f30797dc310be303bec0228bfd628c8b36cecd75f8c858", size = 5561669, upload-time = "2026-12-29T14:10:47.227Z" },
+    { url = "https://files.pythonhosted.org/packages/26/46/468cfae030d43114b90f036a6f101fb8422a98e20ab9244a5e0e9f120b56/granian-3.0.0-cp312-cp312-musllinux_1_1_armv7l.whl", hash = "sha256:714decdcaa2dcbe633f95c01e4b633e09308fcd71191df48f06565a27f592adf", size = 5321007, upload-time = "2026-12-29T14:10:48.777Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/76/3ef7c3c270c250b7c7c02ae90e025bb4841f8df37410757c971b50f8c830/granian-3.0.0-cp312-cp312-musllinux_1_1_x86_64.whl", hash = "sha256:1043e3704f782df77c9be6ab6627432ee2707e3592eaec319ea447f9c4a7a470", size = 5610300, upload-time = "2026-12-29T14:10:50.19Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/ab/3e033816b1ce6493c8f951db632e906571c16bdf8562cd1a632a798c29ac/granian-3.0.0-cp312-cp312-win_amd64.whl", hash = "sha256:f8891451abaed39fd6ab18eefa0d91d15ed5f904e6d7b2e6c3af040e1254e268", size = 3594116, upload-time = "2026-12-29T14:10:51.837Z" },
+    { url = "https://files.pythonhosted.org/packages/58/30/4ddf66d06d806a4590a026842de669984fbb5dcb8375b08aa98c590761f3/granian-3.0.0-cp313-cp313-macosx_10_12_x86_64.whl", hash = "sha256:8a647fc9d8572c7f6a9c2cdaed53833161cb1fa414fe307e818d1f9382e3edd7", size = 4770442, upload-time = "2026-12-29T14:10:53.953Z" },
+    { url = "https://files.pythonhosted.org/packages/1d/d6/70d6f69a49ffeab828b3513417b32017b4de18e49223049cb5234fbc134d/granian-3.0.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:230eabf4b70e6bcccb08e92fa46498b769eed1f4a28ecbbe6481e539ed83a271", size = 4482574, upload-time = "2026-12-29T14:10:55.513Z" },
+    { url = "https://files.pythonhosted.org/packages/89/01/eb12838b26b03ceffa74cf06b6d4679eded5c4a593755815e5011fc51506/granian-3.0.0-cp313-cp313-manylinux2014_i686.manylinux_2_17_i686.whl", hash = "sha256:fe3af532735f9d2bee6521f6bbcdd3dc3fa22cb33306e1fc5a529f310a806d8e", size = 4799971, upload-time = "2026-12-29T14:10:57.079Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/36/2c17fb907ee46a503658a90104b0b614fa5772fedc3e9bf69fc4523769f6/granian-3.0.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:0a809d5514a98d469814981208a1b74dec1a0541376d2ccf7d05f5b6e0961ddb", size = 5413142, upload-time = "2026-12-29T14:10:59.709Z" },
+    { url = "https://files.pythonhosted.org/packages/95/be/087c74f5a31af84eb4cd56bcbaf4dc0ed65c2321e2da43f2b350a4099a21/granian-3.0.0-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:d2812d831eb44a7e58bc3d6fed8af417d3b8bb64daf0e55208ac20e137470dac", size = 5439198, upload-time = "2026-12-29T14:11:01.22Z" },
+    { url = "https://files.pythonhosted.org/packages/0d/08/1527eca44a6d3db93609765720464f7143e63a57fdb36b569568126dd457/granian-3.0.0-cp313-cp313-manylinux_2_28_armv7l.whl", hash = "sha256:4983e2d5af8be470bf3b8b862dd40308d98ee7220acbd4778a80703872de73da", size = 5153935, upload-time = "2026-12-29T14:11:02.712Z" },
+    { url = "https://files.pythonhosted.org/packages/61/92/6580f6bc675ba98da167c14da57da5831cd9ef780a3401664ff993fd7b51/granian-3.0.0-cp313-cp313-musllinux_1_1_aarch64.whl", hash = "sha256:c2a2a2833963a533407f9de7f6098f42a113363b8b8400d4203c682bc7b5c868", size = 5569693, upload-time = "2026-12-29T14:11:04.449Z" },
+    { url = "https://files.pythonhosted.org/packages/94/3f/55c1803b79a33f2380bfda780ee0cb541486b7350b0da7a6a3f22e29bd62/granian-3.0.0-cp313-cp313-musllinux_1_1_armv7l.whl", hash = "sha256:e9900e930b9b5a0642f748879dfc719303cf03031be6730780564c61a8805de8", size = 5310720, upload-time = "2026-12-29T14:11:05.891Z" },
+    { url = "https://files.pythonhosted.org/packages/37/4b/085c445cfe2b167ad7b78c35fc10c92ebbab2d27237d4df1a4185aa3e344/granian-3.0.0-cp313-cp313-musllinux_1_1_x86_64.whl", hash = "sha256:a606fecf9013136422ea503df48ae04f211d6096ff56d4be4465c6b9b23ee4f1", size = 5608206, upload-time = "2026-12-29T14:11:08.017Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/a5/bf3e6bf81a016e89733dd0fcd2f7ed124b62e9c6dfa105e8a5ea2cbfbae7/granian-3.0.0-cp313-cp313-win_amd64.whl", hash = "sha256:2f11b689baecdb7b458aa246c81bd86f6f0e837aff8122289ea54cf86e0997be", size = 3597117, upload-time = "2026-12-29T14:11:09.867Z" },
+    { url = "https://files.pythonhosted.org/packages/c9/37/362e0eef757c31bc3649264c06f807e32d90e12ff9cea194647055c5b7ce/granian-3.0.0-pp311-pypy311_pp73-macosx_10_12_x86_64.whl", hash = "sha256:4220e5ebc15b885cf614d038a03452290bbd156163ced3c4d88bf657562be447", size = 4775711, upload-time = "2026-12-29T14:12:16.366Z" },
+    { url = "https://files.pythonhosted.org/packages/a4/bd/857440ca18454505a44d6c1f4882f36f54f6eb53477001bdcc26c6c238e1/granian-3.0.0-pp311-pypy311_pp73-macosx_11_0_arm64.whl", hash = "sha256:a87f491585f424aa29e8aae23d7e08b475db26b7a75bd83a42a0ce66cbc6d6e9", size = 4512997, upload-time = "2026-12-29T14:12:17.857Z" },
+    { url = "https://files.pythonhosted.org/packages/50/44/e0a52dd5cf35dac1f6c7fed63951d713c8e86a2bf3a22c863068041eb5a5/granian-3.0.0-pp311-pypy311_pp73-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:94998c5db8107675ad3d0164a9cb9d65e6f12de8b0bcfa2ddc14c7bb6e99a40f", size = 5405673, upload-time = "2026-12-29T14:12:19.258Z" },
+    { url = "https://files.pythonhosted.org/packages/1d/7b/491bf7f3a8b16f9ae6a29fa762d8a6e0cad3d3b342fe88aba0a7b6c62923/granian-3.0.0-pp311-pypy311_pp73-manylinux_2_28_aarch64.whl", hash = "sha256:00087a67f5b008d78160b793918f311f66e6762631a1adaa97acf0c83528a0a6", size = 5449727, upload-time = "2026-12-29T14:12:20.819Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/21/dcfad2a1188689118c3810505c8591dcdb5a4eea455a1164aa07e99dc820/granian-3.0.0-pp311-pypy311_pp73-musllinux_1_1_aarch64.whl", hash = "sha256:a04ed0a0eec7d3ee03d6549011e50efcb5ab3466f8415c9dbc160e3383d277b2", size = 5574118, upload-time = "2026-12-29T14:12:22.552Z" },
+    { url = "https://files.pythonhosted.org/packages/fb/5d/c73d44d383baf4e1fc92a8adaa89e0fb640b4167c08e897fc1fbdeb95ae8/granian-3.0.0-pp311-pypy311_pp73-musllinux_1_1_armv7l.whl", hash = "sha256:01c4a64cd3d1b52e145d6dedbffcb3cf772f46468aeb5aadb295a20546b5b573", size = 5329769, upload-time = "2026-12-29T14:12:24.005Z" },
+    { url = "https://files.pythonhosted.org/packages/af/b1/75334f916a81a97469579805b7054931e87e75e83ba60bfe6561f1c7f517/granian-3.0.0-pp311-pypy311_pp73-musllinux_1_1_x86_64.whl", hash = "sha256:b321547349e6f79302efb3fca52f9b154205151b561e05e025ca61d71e21189d", size = 5599700, upload-time = "2026-12-29T14:12:25.515Z" },
+    { url = "https://files.pythonhosted.org/packages/33/0d/2ac6866df1969fa4b198e441547f97915300e4458cb1e8e4da1af843ab11/granian-3.0.0-pp311-pypy311_pp73-win_amd64.whl", hash = "sha256:f1068816d76cbe4068cb80c88ddc2f1ce6334e6313a87f07d91c5936da668395", size = 3601919, upload-time = "2026-12-29T14:12:26.991Z" },
+    { url = "https://files.pythonhosted.org/packages/ec/a3/269c29a0470e574cb1e3f1db2835ad0ad6dad3f0f9349df2074f9a3f17b1/granian-3.0.0-pp312-pypy312_pp80-macosx_10_12_x86_64.whl", hash = "sha256:10e7d326f82b0ac9109330def6ffb3d3b12fab3cc4942754feabd8eb7b9bda4d", size = 4769791, upload-time = "2026-12-29T14:12:28.504Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/ee/fdeaa2d33a736b54f7bb9ccf156cd434a9a998460f04160812083d571d06/granian-3.0.0-pp312-pypy312_pp80-macosx_11_0_arm64.whl", hash = "sha256:a44fd9342a17aa0a1b64237b9c6cc67b40b92fb640b62d585e041e9e90e614a1", size = 4497101, upload-time = "2026-12-29T14:12:29.952Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/3d/72b1ba3b41e466b04020869054edb845e02e146b2a95fe0f23e5e1694159/granian-3.0.0-pp312-pypy312_pp80-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:95105d2c027447a6d8addf804084326b359d695f79fd5bce8d147a6d951638a0", size = 5400024, upload-time = "2026-12-29T14:12:31.487Z" },
+    { url = "https://files.pythonhosted.org/packages/1a/69/4644cccaa46ded5fbb4be74a2e2e1d81bd7d7de760370ed9ddc8e5f661d9/granian-3.0.0-pp312-pypy312_pp80-manylinux_2_28_aarch64.whl", hash = "sha256:57ce0871e9e3c353c45807448745d991aa1bd38eaa69ff3c50511ddaf580ad35", size = 5446714, upload-time = "2026-12-29T14:12:33.166Z" },
+    { url = "https://files.pythonhosted.org/packages/85/0e/a529f872340806a85477bf5534ea63e1c06b321425a76ac72e4b2c21ff5c/granian-3.0.0-pp312-pypy312_pp80-musllinux_1_1_aarch64.whl", hash = "sha256:4b0856d1d8afae8b32ce09dbad6eb507301d34ec2e516ef654419e9c11833330", size = 5568400, upload-time = "2026-12-29T14:12:34.908Z" },
+    { url = "https://files.pythonhosted.org/packages/9e/6d/4fc01dad9a368021f3acd3c10f5ae119cd83ec848776432595aa6d74c1e0/granian-3.0.0-pp312-pypy312_pp80-musllinux_1_1_armv7l.whl", hash = "sha256:1d4b2fb4cfdb81cd48ac176b0d36a505a8cf5bc0dedb87a935d376a71f01eb8c", size = 5323046, upload-time = "2026-12-29T14:12:37.08Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/52/baa81d9c0138aa923a392753e8ce597de18a856806f842aef7c4e3390450/granian-3.0.0-pp312-pypy312_pp80-musllinux_1_1_x86_64.whl", hash = "sha256:957b89b220d8cbae41dbf5e11647706837a424f88988555ac6257ba4f26de6b8", size = 5593159, upload-time = "2026-12-29T14:12:38.95Z" },
+    { url = "https://files.pythonhosted.org/packages/65/bf/d6e7da14b3d06ea2df2699bf283053e2cfff4f92e4222812983ccf5d1df5/granian-3.0.0-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:76d7b3d2768b1ae6e00ce5e99a2f5a3139620988c8c91b7af28c3533024eb0ef", size = 3594634, upload-time = "2026-12-29T14:12:40.282Z" },
 ]
 
 [[package]]
@@ -1816,14 +1824,14 @@ dev = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.22.1" },
     { name = "alembic", specifier = ">=1.20.1" },
-    { name = "apprise", specifier = ">=2.4.0,<3.0.0" },
+    { name = "apprise", specifier = ">=2.5.0,<3.0.0" },
     { name = "apscheduler", specifier = ">=3.11.4,<4.0.0" },
     { name = "argon2-cffi", specifier = ">=25.1.0" },
     { name = "authlib", specifier = ">=1.10.0" },
     { name = "cryptography", specifier = ">=51.0.1" },
-    { name = "fastapi", extras = ["standard"], specifier = ">=0.170.1" },
+    { name = "fastapi", extras = ["standard"], specifier = ">=0.170.9" },
     { name = "filelock", marker = "extra == 'desktop'", specifier = ">=4.7.0" },
-    { name = "granian", specifier = ">=2.8.10" },
+    { name = "granian", specifier = ">=3.0.0" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
     { name = "niquests", extras = ["speedups"], specifier = ">=3.21.6" },
     { name = "pillow", specifier = ">=13.0.0" },
