@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Updated backend dependencies (apprise, fastapi, and granian).
+
 ### Fixed
 
 - Retained playback still counts toward series and season activity rules after the played episode is removed when another episode from that season remains on the same media server. (#617)

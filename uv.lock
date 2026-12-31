@@ -72,7 +72,7 @@ wheels = [
 
 [[package]]
 name = "apprise"
-version = "2.4.0"
+version = "2.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -84,9 +84,9 @@ dependencies = [
     { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/df/91/73a4321c4c75f2bd433ddbde6b4976f223e601eab6897471447eee9d3aee/apprise-2.4.0.tar.gz", hash = "sha256:972116d8ca674512b2e5408ad2d39200d887db4dd5861c711f0ccca2ba24305b", size = 4010427, upload-time = "2026-12-06T04:40:16.585Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/d0/caa259bd0348642ac28a09a194b38c2f79fa196542f35da4695941f99e36/apprise-2.5.0.tar.gz", hash = "sha256:e7c402ddb000ad06ec35a1859bb2a25dfe63a3fc202237b059f070f8a7b15de1", size = 4460944, upload-time = "2026-12-31T01:04:31.166Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cf/38/71c1bb9d94f60ea50928383acd8b9d536697b432d290000d5aeb3a7fb661/apprise-2.4.0-py3-none-any.whl", hash = "sha256:99c154c730ec8bec469aeb7b35c110801f74c89947c566cfa285e67cf16655ac", size = 2929573, upload-time = "2026-12-06T04:40:14.146Z" },
+    { url = "https://files.pythonhosted.org/packages/0e/49/c6508d36d067df891a5d76ec7011ba1820468bd0383f25f197357b018e7d/apprise-2.5.0-py3-none-any.whl", hash = "sha256:e7fa09439621c582dc0be4d32992673c2e4c10d017b6cc8d302571517078da69", size = 3192811, upload-time = "2026-12-31T01:04:28.625Z" },
 ]
 
 [[package]]
@@ -1816,7 +1816,7 @@ dev = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.22.1" },
     { name = "alembic", specifier = ">=1.20.1" },
-    { name = "apprise", specifier = ">=2.4.0,<3.0.0" },
+    { name = "apprise", specifier = ">=2.5.0,<3.0.0" },
     { name = "apscheduler", specifier = ">=3.11.4,<4.0.0" },
     { name = "argon2-cffi", specifier = ">=25.1.0" },
     { name = "authlib", specifier = ">=1.10.0" },
