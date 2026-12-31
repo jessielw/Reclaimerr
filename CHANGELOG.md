@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Retained playback still counts toward series and season activity rules after the played episode is removed when another episode from that season remains on the same media server. (#617)
+
 ## [0.6.33] - 2026-12-28
 
 ### Added

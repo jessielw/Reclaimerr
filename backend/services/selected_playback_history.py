@@ -24,9 +24,11 @@ from backend.services.playback_history import (
     PlaybackRuleSnapshot,
     PlaybackTargetKey,
     _Aggregate,
+    _episode_parents_by_identity,
     _has_stable_history_identity,
     _history_identity_blocked,
     _identity_maps,
+    _retained_episode_parent_targets,
 )
 from backend.services.playback_selection import load_history_sources
 
@@ -172,6 +174,7 @@ async def load_selected_history_snapshot(
             episode_targets,
             stable_movies,
             stable_episodes,
+            _episode_parents_by_identity(episodes),
         )
         for keys in [*movie_targets.values(), *episode_targets.values()]:
             for key in keys:
@@ -190,6 +193,9 @@ async def load_selected_history_snapshot(
         )
     }
     by_target: dict[PlaybackTargetKey, list[PlaybackHistoryEvent]] = defaultdict(list)
+    uncertain_by_target: dict[PlaybackTargetKey, list[PlaybackHistoryEvent]] = (
+        defaultdict(list)
+    )
     unmatched_sources: dict[tuple[int, str], list[PlaybackHistoryEvent]] = defaultdict(
         list
     )
@@ -204,7 +210,9 @@ async def load_selected_history_snapshot(
         )
         if source is None or not source.event_matches(event):
             continue
-        movies, episodes, stable_movies, stable_episodes = source_maps[source.server_id]
+        movies, episodes, stable_movies, stable_episodes, episode_parents = source_maps[
+            source.server_id
+        ]
         if _history_identity_blocked(event):
             keys = []
         elif event.provider_media_type == "movie":
@@ -221,6 +229,16 @@ async def load_selected_history_snapshot(
                 if event.tmdb_id is not None
                 else episodes.get(event.source_item_id, [])
             )
+            if not keys and event.provider_media_type == "episode":
+                keys, uncertain_keys = _retained_episode_parent_targets(
+                    event,
+                    source.server_id,
+                    episode_parents,
+                    item_still_present=event.source_item_id in episodes
+                    or event.source_item_id in movies,
+                )
+                for key in set(uncertain_keys):
+                    uncertain_by_target[key].append(event)
         if not keys and not _has_stable_history_identity(event):
             unmatched_sources[(source.server_id, event.provider_media_type)].append(
                 event
@@ -254,24 +272,18 @@ async def load_selected_history_snapshot(
                 sources[s].provider in {Service.TRACEARR, Service.TAUTULLI}
                 for s in servers
             )
+            event_type = "movie" if scope == "movie_version" else "episode"
+            uncertain_events = uncertain_by_target.get(key, []) + [
+                event
+                for server in servers
+                for event in unmatched_sources[(server, event_type)]
+            ]
             values[key] = history_values(
                 by_target[key],
                 completion_supported=completion_supported,
-                uncertain_events=[
-                    event
-                    for server in servers
-                    for event in unmatched_sources[
-                        (server, "movie" if scope == "movie_version" else "episode")
-                    ]
-                ],
+                uncertain_events=uncertain_events,
             )
-            uncertain = any(
-                unmatched_sources[
-                    (server, "movie" if scope == "movie_version" else "episode")
-                ]
-                for server in servers
-            )
-            if uncertain and (
+            if uncertain_events and (
                 requested_fields is None or not requested_fields.issubset(values[key])
             ):
                 detail = "unmatched provider history prevents complete totals"

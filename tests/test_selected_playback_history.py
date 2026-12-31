@@ -27,6 +27,7 @@ from backend.database.models import (
     Episode,
     Movie,
     MovieVersion,
+    PlaybackHistoryAggregate,
     PlaybackHistoryEvent,
     ReclaimRule,
     Season,
@@ -37,6 +38,7 @@ from backend.database.models import (
 )
 from backend.enums import MediaType, Service, UserRole
 from backend.models.settings import ServiceConfigUpdate
+from backend.services import playback_history
 from backend.services.playback_history import (
     PlaybackProviderStatus,
     PlaybackRefreshResult,
@@ -559,6 +561,160 @@ class SelectedHistorySnapshotTests(unittest.IsolatedAsyncioTestCase):
                         "playback_history.has_completed_watch"
                     ]
                 )
+
+    async def test_retained_episode_keeps_parent_activity_after_removal(self) -> None:
+        played_at = datetime(2026, 1, 1)
+        async with self.sessions() as db:
+            series = Series(title="Show", tmdb_id=300)
+            db.add(series)
+            await db.flush()
+            season = Season(series_id=series.id, season_number=1)
+            db.add(season)
+            await db.flush()
+            played = Episode(
+                season_id=season.id, episode_number=1, plex_rating_key="ep-1"
+            )
+            remaining = Episode(
+                season_id=season.id, episode_number=2, plex_rating_key="ep-2"
+            )
+            event = self.event(
+                self.tautulli, "episode", played_at, item="ep-1", completed=None
+            )
+            event.provider_media_type = "episode"
+            event.tmdb_id = series.tmdb_id
+            event.season_number = 1
+            event.episode_number = 1
+            db.add_all([played, remaining, event])
+            await db.commit()
+
+        parent_keys = {("series", series.id), ("season", season.id)}
+
+        async def check_activity(episode_id: int | None) -> None:
+            with patch.object(playback_history, "async_db", self.sessions):
+                await playback_history.rebuild_playback_history_aggregates()
+            expected_keys = parent_keys.copy()
+            if episode_id is not None:
+                expected_keys.add(("episode", episode_id))
+            async with self.sessions() as db:
+                snapshot = await load_selected_history_snapshot(db, self.refresh())
+                for key in expected_keys:
+                    values = snapshot.values_by_target[key]
+                    self.assertTrue(values["playback_history.has_activity"])
+                    self.assertEqual(values["playback_history.play_count"], 1)
+                    self.assertEqual(
+                        values["playback_history.last_activity_at"], played_at
+                    )
+                    self.assertNotIn("playback_history.has_completed_watch", values)
+                self.assertFalse(
+                    snapshot.values_by_target[("episode", remaining.id)][
+                        "playback_history.has_activity"
+                    ]
+                )
+                aggregates = (
+                    await db.scalars(sa.select(PlaybackHistoryAggregate))
+                ).all()
+                self.assertEqual(
+                    {(row.target_scope, row.target_id) for row in aggregates},
+                    expected_keys,
+                )
+                for row in aggregates:
+                    self.assertEqual(row.play_count, 1)
+                    self.assertEqual(row.last_activity_at, played_at)
+                (retained,) = (await db.scalars(sa.select(PlaybackHistoryEvent))).all()
+                self.assertEqual(retained.episode_id, episode_id)
+                self.assertEqual(retained.series_id, series.id)
+                self.assertEqual(retained.season_id, season.id)
+                self.assertIsNone(retained.completed)
+
+        await check_activity(played.id)
+        async with self.sessions() as db:
+            await db.delete(await db.get_one(Episode, played.id))
+            await db.commit()
+        await check_activity(None)
+        await check_activity(None)
+        async with self.sessions() as db:
+            restored = Episode(
+                season_id=season.id, episode_number=1, plex_rating_key="restored"
+            )
+            db.add(restored)
+            await db.commit()
+        await check_activity(restored.id)
+
+    async def test_retained_episode_parent_requires_same_server_and_no_item_conflict(
+        self,
+    ) -> None:
+        async with self.sessions() as db:
+            series = Series(title="Show", tmdb_id=300)
+            db.add(series)
+            await db.flush()
+            season = Season(series_id=series.id, season_number=1)
+            db.add(season)
+            await db.flush()
+            remaining = Episode(
+                season_id=season.id, episode_number=2, plex_rating_key="reused"
+            )
+            event = self.event(
+                self.tautulli, "episode", datetime(2026, 1, 1), item="reused"
+            )
+            event.provider_media_type = "episode"
+            event.tmdb_id = series.tmdb_id
+            event.season_number = 1
+            event.episode_number = 1
+            db.add_all([remaining, event])
+            await db.commit()
+            parent_keys = [("series", series.id), ("season", season.id)]
+
+            snapshot = await load_selected_history_snapshot(db, self.refresh())
+            for key in parent_keys:
+                self.assertNotIn(
+                    "playback_history.has_activity",
+                    snapshot.values_by_target.get(key, {}),
+                )
+
+            remaining.plex_rating_key = "ep-2"
+            event.observed_service_config_id = None
+            await db.commit()
+            snapshot = await load_selected_history_snapshot(db, self.refresh())
+            for key in parent_keys:
+                self.assertNotIn(
+                    "playback_history.has_activity",
+                    snapshot.values_by_target.get(key, {}),
+                )
+
+            linked = ServiceConfig(
+                service_type=Service.JELLYFIN,
+                name="Linked Jellyfin",
+                enabled=True,
+                base_url="http://linked",
+                api_key=fer_encrypt("key"),
+                extra_settings={"playback_history_provider": "playback_reporting"},
+            )
+            db.add(linked)
+            await db.flush()
+            event.source_service = event.observed_service = Service.JELLYFIN
+            event.source_service_config_id = linked.id
+            event.observed_service_config_id = linked.id
+            await db.commit()
+            refresh = self.refresh()
+            refresh.statuses.append(
+                PlaybackProviderStatus(
+                    config_id=linked.id,
+                    provider=Service.JELLYFIN,
+                    observed_service=Service.JELLYFIN,
+                    observed_config_id=linked.id,
+                    available=True,
+                )
+            )
+            snapshot = await load_selected_history_snapshot(db, refresh)
+            for key in parent_keys:
+                self.assertFalse(
+                    snapshot.values_by_target[key]["playback_history.has_activity"]
+                )
+
+        with patch.object(playback_history, "async_db", self.sessions):
+            await playback_history.rebuild_playback_history_aggregates()
+        async with self.sessions() as db:
+            self.assertIsNone(await db.scalar(sa.select(PlaybackHistoryAggregate)))
 
     async def test_unidentified_history_prevents_returning_partial_totals(self) -> None:
         async with self.sessions() as db:
